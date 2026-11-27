@@ -10,6 +10,7 @@
 //! - `GET  /pin/:id.jpeg`                 - pinned JPEG or kind placeholder redirect
 //! - `POST /handoff`                      - trusted tier-to-tier thumbnail handoff
 //! - `POST /batch`                        - batch thumbnail + describe; waits for all items, returns one JSON object
+//! - `GET  /openapi.json`                 - machine-readable HTTP contract (public)
 //!
 //! # Server token
 //!
@@ -322,6 +323,26 @@ pub fn public_thumbnail_routes() -> axum::Router<Arc<Runtime>> {
         .layer(axum::middleware::from_fn(pin_minimum_runtime));
     pins.route("/placeholder/{kind}", get(placeholder))
         .layer(axum::middleware::from_fn(log_public_thumbnail_request))
+        // Added after the logging layer: docs do not belong in the thumbnail
+        // request log.
+        .route("/openapi.json", get(openapi_json))
+}
+
+/// `GET /openapi.json` - the machine-readable HTTP contract.
+///
+/// The document is compiled from [`crate::openapi`] and is framework-free, so
+/// the Cloudflare Worker serves the identical bytes.  Public: the API shape is
+/// not a secret, and the document contains no environment or host details.
+pub async fn openapi_json() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        crate::openapi::document_json(),
+    )
+        .into_response()
 }
 
 fn has_pin_referrer(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {

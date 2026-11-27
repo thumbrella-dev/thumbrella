@@ -35,6 +35,7 @@ pub fn decode_cache_field(value: Option<&str>) -> (Option<CacheHints>, bool) {
 
 /// Accepts either a bare URL string or a full object.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(untagged)]
 pub enum ThumbInput {
     /// Bare URL string - all other fields take defaults.
@@ -45,6 +46,7 @@ pub enum ThumbInput {
 
 /// Full object-form item input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ThumbObject {
     /// Source URL.
     pub url: String,
@@ -97,6 +99,7 @@ impl ThumbInput {
 
 /// Top-level batch call request - the outer HTTP request envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CallRequest {
     /// Items to process.
     pub items: Vec<ThumbInput>,

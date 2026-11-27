@@ -33,6 +33,8 @@ pub mod http_buf;
 pub mod http_cache;
 pub mod local_path;
 pub mod media;
+#[cfg(feature = "openapi")]
+pub mod openapi;
 pub mod pipeline;
 pub mod prewarm;
 pub mod request;

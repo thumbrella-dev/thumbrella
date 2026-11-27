@@ -54,6 +54,7 @@ use serde::{Deserialize, Serialize};
 /// This is a product-visible enumeration; keep the variants stable and add new
 /// ones conservatively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum FileKind {

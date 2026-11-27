@@ -17,6 +17,11 @@ required-features = ["native"]
 # Default: full native HTTP server with threading and async runtime.
 default = ["native"]
 
+# openapi - compiles the machine-readable HTTP contract in `openapi.rs`.
+# Framework-free, so both the native axum server and the Cloudflare Worker
+# link it.  Carries no runtime deps beyond utoipa's proc macros.
+openapi = ["dep:utoipa"]
+
 # native - enables the tokio runtime, axum HTTP server, reqwest outbound
 # fetch, and all other OS/thread-dependent plumbing.  Disable this feature
 # when targeting wasm32 (the workers build lives in a downstream crate that
@@ -35,6 +40,7 @@ native = [
     "dep:libc",
     "dep:hmac",
     "dep:getrandom",
+    "openapi",
 ]
 
 [dependencies]
@@ -43,6 +49,9 @@ serde       = { version = "1", features = ["derive"] }
 serde_json  = { version = "1", features = ["preserve_order"] }
 roxmltree   = "0.21"
 tracing     = "0.1"
+# Compile-time OpenAPI document generation (see `src/openapi.rs`).  Optional
+# so wasm builds that do not serve the spec stay lean.
+utoipa      = { version = "6", optional = true }
 futures     = { version = "0.3", default-features = false, features = ["alloc"] }
 base64      = "0.23"
 infer       = "0.22"

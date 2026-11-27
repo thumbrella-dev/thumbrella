@@ -38,6 +38,7 @@ pub enum RenderHandler {
 
 /// High-level outcome of processing a single item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ResultStatus {
     Success,
@@ -55,6 +56,7 @@ pub enum ResultStatus {
 
 /// How the thumbnail was produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ResultSource {
     /// Full compute render for this media type.
@@ -97,6 +99,7 @@ pub struct CallRecord {
 /// Clients can compare fields to deduplicate across requests; the server
 /// stores this payload inside a cache entry, with its source URL cleared.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ThumbMedia {
     /// Source size from `Content-Length` or observed EOF, or 0 when unknown.
     pub file_size: u64,
@@ -113,9 +116,14 @@ pub struct ThumbMedia {
     /// Clients can compare this to deduplicate placeholder images.
     pub placeholder: String,
     /// Format-specific metadata (dimensions, colour depth, …).
+    ///
+    /// Deliberately free-form: the keys depend on the detected kind, so the
+    /// schema only promises an object.
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub properties: Value,
     /// Encoded JPEG thumbnail bytes, base64 in JSON.
     #[serde(with = "base64_bytes")]
+    #[cfg_attr(feature = "openapi", schema(value_type = String, format = Byte))]
     pub thumbnail: Vec<u8>,
     /// Source URL that produced this thumbnail.
     pub url: String,
@@ -145,6 +153,7 @@ impl Default for ThumbMedia {
 /// [`media`](ThumbMedia) is the stable, cacheable payload - two results
 /// for the same file share the same `media`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ThumbResult {
     /// Canonical cache identity used for lookups.
     ///
@@ -166,6 +175,10 @@ pub struct ThumbResult {
     /// Relative JPEG pin URL, including untracked placeholder candidates.
     /// Null when pinning is disabled or neither a thumbnail nor a successful
     /// placeholder is available to pin. Pin reads do not extend its lifetime.
+    ///
+    /// The path is opaque and unguessable, and the pin endpoint is deliberately
+    /// not part of the documented API.  Use this value as returned; do not
+    /// construct or enumerate pin URLs.
     #[serde(default)]
     pub pin: Option<String>,
     /// Wall-clock seconds to produce this result.

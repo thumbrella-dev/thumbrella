@@ -2,6 +2,7 @@
 
 ## Development
 
+-Add openapi.json spec
 
 ## 2.5.1 - 2026/11/25
 
