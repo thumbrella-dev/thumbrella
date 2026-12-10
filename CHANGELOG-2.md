@@ -2,6 +2,11 @@
 
 ## Development
 
+
+## 2.6.0 - 2026/12/10
+
+Faster document thumbnails and standard api spec
+
 - Slow tier3 tools (blender, soffice) startup parallel with file download
 - Optimize pdf render options
 - Add openapi.json spec
