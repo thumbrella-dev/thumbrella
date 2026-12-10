@@ -339,6 +339,28 @@ impl<S: HttpStream> HttpBuffer<S> {
         self.pages.get(&0).cloned()
     }
 
+    /// Whether the complete source is already cached for a read from offset zero.
+    pub fn is_fully_buffered(&self) -> bool {
+        let Some(len) = self.content_length else {
+            return false;
+        };
+        if self.streaming_mode {
+            return false;
+        }
+        let mut offset = 0u64;
+        while offset < len {
+            let Some(page) = self.pages.get(&(offset / PAGE_SIZE as u64)) else {
+                return false;
+            };
+            let needed = (len - offset).min(PAGE_SIZE as u64) as usize;
+            if page.len() < needed {
+                return false;
+            }
+            offset += needed as u64;
+        }
+        true
+    }
+
     //  Accounting
 
     /// Total bytes received from the network so far.
@@ -1098,6 +1120,27 @@ mod sparse_range_tests {
             (300 * 1024 + 17..300 * 1024 + 117).map(|index| (index % 251) as u8).collect::<Vec<_>>()
         );
         assert_eq!(buffer.bytes_fetched(), 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn fully_buffered_requires_every_source_page() {
+        let mut buffer =
+            HttpBuffer::<MockStream>::open("valid".into(), ConnectOptions::default()).await.unwrap();
+        assert!(!buffer.is_fully_buffered());
+        buffer.read_at(0, PAGE_SIZE).await.unwrap();
+        assert!(!buffer.is_fully_buffered());
+        buffer.read_at(0, 512 * 1024).await.unwrap();
+        assert!(buffer.is_fully_buffered());
+        buffer.content_length = Some(512 * 1024 - 1);
+        assert!(buffer.is_fully_buffered());
+        buffer.content_length = None;
+        assert!(!buffer.is_fully_buffered());
+        buffer.content_length = Some(512 * 1024);
+        buffer.streaming_mode = true;
+        assert!(!buffer.is_fully_buffered());
+        buffer.streaming_mode = false;
+        buffer.pages.remove(&1);
+        assert!(!buffer.is_fully_buffered());
     }
 
     #[tokio::test]

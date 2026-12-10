@@ -2,7 +2,9 @@
 
 ## Development
 
--Add openapi.json spec
+- Slow tier3 tools (blender, soffice) startup parallel with file download
+- Optimize pdf render options
+- Add openapi.json spec
 
 ## 2.5.1 - 2026/11/25
 

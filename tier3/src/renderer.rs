@@ -1229,6 +1229,7 @@ async fn render_document_tier3(cook: &mut dyn RenderCook, ext: &str) -> bool {
         return false;
     }
 
+    let parallel_start = !cook.source_is_buffered() && !cook.input_url().starts_with("file://");
     let Some(mut reader) = cook.take_reader() else {
         return false;
     };
@@ -1236,7 +1237,7 @@ async fn render_document_tier3(cook: &mut dyn RenderCook, ext: &str) -> bool {
     let ext_owned = ext.to_string();
     let result = tokio::task::spawn_blocking(move || {
         if is_office {
-            crate::office::run_office_handler(&mut *reader, &ext_owned)
+            crate::office::run_office_handler_with_startup(&mut *reader, &ext_owned, parallel_start)
         } else {
             run_pdftoppm_handler(&mut *reader)
         }
@@ -1262,9 +1263,9 @@ async fn render_document_tier3(cook: &mut dyn RenderCook, ext: &str) -> bool {
 
 /// Render the first page of a PDF to a PNG via poppler's `pdftoppm`.
 ///
-/// `pdftoppm` is invoked as a standalone subprocess (the established tier 3
-/// pattern - no dlopen, no C linkage).  The first page is rasterized at
-/// 150 DPI; the deliver step scales it down to the canonical canvas.
+/// `pdftoppm` is invoked as a standalone subprocess. The first page is
+/// rasterized with its longest side at 400 pixels; the deliver step scales it
+/// to the canvas.
 ///
 /// The page count is read from `pdfinfo` and reported as the optional
 /// `pages` document property.  When `pdfinfo` is unavailable the property
@@ -1292,8 +1293,8 @@ fn run_pdftoppm_handler(reader: &mut dyn tier1::ReadSeek) -> Result<RenderOutput
         .arg("1")
         .arg("-l")
         .arg("1")
-        .arg("-r")
-        .arg("150")
+        .arg("-scale-to")
+        .arg("400")
         .arg("-singlefile")
         .arg("-png")
         .arg(&input_path)
@@ -1367,13 +1368,15 @@ async fn render_geometry_tier3(cook: &mut dyn RenderCook, ext: &str) -> bool {
         cook.note(&format!("no geometry backend available for {ext}"));
         return false;
     }
+    let parallel_start = !cook.source_is_buffered() && !cook.input_url().starts_with("file://");
     let Some(mut reader) = cook.take_reader() else {
         return false;
     };
     let ext = ext.to_string();
     let result = tokio::task::spawn_blocking(move || {
         try_geometry_handlers(&handlers, |handler| match handler.name {
-            "blender" => run_blender_geometry_handler(&mut *reader, &ext),
+            "blender" if parallel_start => run_blender_geometry_handler(&mut *reader, &ext),
+            "blender" => run_blender_standalone(&mut *reader, &ext),
             "f3d" => run_f3d_geometry_handler(&mut *reader, &ext),
             "usdz" => run_usdz_via_obj_handler(&mut *reader, &ext),
             _ => run_subprocess_handler(&mut *reader, &ext, handler.command),
@@ -1409,6 +1412,150 @@ fn run_blender_geometry_handler(
     reader: &mut dyn tier1::ReadSeek,
     ext: &str,
 ) -> Result<RenderOutput, String> {
+    let arena = ScratchArena::new(100 * 1024 * 1024).map_err(|e| format!("scratch arena: {e}"))?;
+    let script = arena
+        .stage_bytes(BLENDER_RENDER_PY.as_bytes(), "blender_render.py")
+        .map_err(|e| format!("stage Blender script: {e}"))?;
+    let mut worker = match BlenderWorker::start(&arena, &script) {
+        Ok(worker) => worker,
+        Err(error) => {
+            tier1::ux::get().warn_message(&format!(
+                "Blender parallel startup failed; using standalone renderer: {error}"
+            ));
+            return run_blender_standalone(reader, ext);
+        }
+    };
+
+    reader.seek(std::io::SeekFrom::Start(0)).map_err(|e| format!("rewind input: {e}"))?;
+    let input = arena
+        .stage_reader(reader, &format!("input.{ext}"))
+        .map_err(|e| format!("stage input: {e}"))?;
+    let image = arena.output_path("png");
+    if input.to_str().is_none() || image.to_str().is_none() {
+        drop(worker);
+        tier1::ux::get()
+            .warn_message("Blender parallel startup requires UTF-8 paths; using standalone renderer");
+        let mut staged = std::fs::File::open(&input).map_err(|e| format!("open staged input: {e}"))?;
+        return run_blender_standalone(&mut staged, ext);
+    }
+    let deadline = std::time::Instant::now() + crate::sandbox::blender().timeout;
+    if let Err(error) = worker.wait_ready() {
+        drop(worker);
+        if std::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        tier1::ux::get().warn_message(&format!(
+            "Blender parallel startup failed; using standalone renderer: {error}"
+        ));
+        let mut staged = std::fs::File::open(&input).map_err(|e| format!("open staged input: {e}"))?;
+        return run_blender_standalone(&mut staged, ext);
+    }
+
+    let stdout = worker.render(&input, &image, ext, deadline)?;
+    let has_appearance = parse_blender_appearance(&stdout)?;
+    finish_blender_render(&arena, &image, has_appearance)
+}
+
+struct BlenderWorker {
+    child: crate::sandbox::RunningChild,
+    ready: std::path::PathBuf,
+    stdout: std::path::PathBuf,
+    stderr: std::path::PathBuf,
+    started: std::time::Instant,
+}
+
+impl BlenderWorker {
+    fn start(arena: &ScratchArena, script: &std::path::Path) -> Result<Self, String> {
+        use std::process::Stdio;
+
+        let ready = arena.root().join("blender-ready");
+        let stdout = arena.root().join("blender-stdout");
+        let stderr = arena.root().join("blender-stderr");
+        let mut cmd = crate::blender::command(script, arena)
+            .map_err(|e| format!("prepare Blender command: {e}"))?;
+        cmd.args(["--", "standby"])
+            .arg(&ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(std::fs::File::create(&stdout).map_err(|e| format!("stdout: {e}"))?))
+            .stderr(Stdio::from(std::fs::File::create(&stderr).map_err(|e| format!("stderr: {e}"))?));
+        let started = std::time::Instant::now();
+        let child = crate::sandbox::RunningChild::spawn(&mut cmd, &crate::sandbox::blender())
+            .map_err(|e| format!("start Blender: {e}"))?;
+        tbr_debug!("[tier3] Blender starting while input is staged");
+        Ok(Self {
+            child,
+            ready,
+            stdout,
+            stderr,
+            started,
+        })
+    }
+
+    fn wait_ready(&mut self) -> Result<(), String> {
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|e| format!("check Blender: {e}"))? {
+                let stderr =
+                    std::fs::read(&self.stderr).map_err(|e| format!("read Blender stderr: {e}"))?;
+                return Err(format!(
+                    "Blender exited before ready: {status}: {}",
+                    String::from_utf8_lossy(&stderr).trim()
+                ));
+            }
+            if self.ready.is_file() {
+                tbr_debug!("[tier3] Blender ready");
+                return Ok(());
+            }
+            if self.started.elapsed() >= crate::sandbox::blender().timeout {
+                return Err("Blender startup timed out".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn render(
+        &mut self,
+        input: &std::path::Path,
+        output: &std::path::Path,
+        ext: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Vec<u8>, String> {
+        use std::io::Write;
+
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Blender render timed out".into());
+        }
+        let mut stdin = self.child.take_stdin().ok_or("Blender stdin unavailable")?;
+        let request = serde_json::to_vec(&(input, output, ext))
+            .map_err(|e| format!("encode Blender request: {e}"))?;
+        let sender = std::thread::spawn(move || {
+            stdin.write_all(&request)?;
+            stdin.write_all(b"\n")
+        });
+        tbr_debug!("[tier3] Blender dispatched");
+        let status = self.child.wait(remaining);
+        if status.is_err() {
+            self.child.stop();
+        }
+        let sent = sender.join().map_err(|_| "Blender request writer panicked")?;
+        let status = status.map_err(|e| format!("wait for Blender: {e}"))?;
+        let stdout = std::fs::read(&self.stdout).map_err(|e| format!("read Blender stdout: {e}"))?;
+        let stderr = std::fs::read(&self.stderr).map_err(|e| format!("read Blender stderr: {e}"))?;
+        dump_subprocess("blender", &status, &stdout, &stderr);
+        if !status.success() {
+            return Err(format!(
+                "Blender exited {}: {} {}",
+                status,
+                String::from_utf8_lossy(&stderr).trim(),
+                String::from_utf8_lossy(&stdout).trim()
+            ));
+        }
+        sent.map_err(|e| format!("send Blender request: {e}"))?;
+        Ok(stdout)
+    }
+}
+
+fn run_blender_standalone(reader: &mut dyn tier1::ReadSeek, ext: &str) -> Result<RenderOutput, String> {
     use std::process::Stdio;
 
     reader.seek(std::io::SeekFrom::Start(0)).map_err(|e| format!("rewind input: {e}"))?;
@@ -1443,6 +1590,14 @@ fn run_blender_geometry_handler(
         return Err(format!("Blender exited {}: {} {}", output.status, stderr.trim(), stdout.trim()));
     }
     let has_appearance = parse_blender_appearance(&output.stdout)?;
+    finish_blender_render(&arena, &image, has_appearance)
+}
+
+fn finish_blender_render(
+    arena: &ScratchArena,
+    image: &std::path::Path,
+    has_appearance: bool,
+) -> Result<RenderOutput, String> {
     let bytes = arena.read_output(&image).map_err(|e| format!("read Blender output: {e}"))?;
     let img = image::load_from_memory(&bytes).map_err(|e| format!("decode Blender PNG: {e}"))?;
     // Crop before grading: the grade is position-independent, so this avoids
@@ -1926,6 +2081,50 @@ mod tests {
         should_stage,
     };
 
+    #[test]
+    fn pdf_render_scales_small_and_large_pages_to_the_same_pixel_size() {
+        if which::which("pdftoppm").is_err() {
+            eprintln!("skipping PDF render test: pdftoppm not installed");
+            return;
+        }
+        tier1::ux::init();
+
+        for (width, height) in [(153, 198), (612, 792), (792, 612)] {
+            let objects = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] \
+                     /Resources << >> /Contents 4 0 R >>"
+                ),
+                "<< /Length 0 >>\nstream\n\nendstream".to_string(),
+            ];
+            let mut pdf = String::from("%PDF-1.4\n");
+            let mut offsets = Vec::new();
+            for (index, object) in objects.iter().enumerate() {
+                offsets.push(pdf.len());
+                pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+            }
+            let xref = pdf.len();
+            pdf.push_str("xref\n0 5\n0000000000 65535 f \n");
+            for offset in offsets {
+                pdf.push_str(&format!("{offset:010} 00000 n \n"));
+            }
+            pdf.push_str(&format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"));
+
+            let result = super::run_pdftoppm_handler(&mut std::io::Cursor::new(pdf.into_bytes()))
+                .expect("render PDF");
+            let (w, h) = (result.image.width(), result.image.height());
+            assert_eq!(w.max(h), 400, "page {width}x{height}");
+            assert!((309..=310).contains(&w.min(h)), "page {width}x{height}: {w}x{h}");
+            assert_eq!(w > h, width > height, "page orientation");
+            assert_eq!(result.renderer.as_deref(), Some("pdftoppm"));
+            if which::which("pdfinfo").is_ok() {
+                assert_eq!(result.properties.unwrap()["pages"], 1);
+            }
+        }
+    }
+
     /// Only a measured, small, remote body on a live connection is worth
     /// copying; everything else lets the tool fetch it.
     #[test]
@@ -1967,6 +2166,22 @@ mod tests {
         assert_eq!(graded.get_pixel(0, 0)[3], 255);
         assert_eq!(graded.get_pixel(1, 0)[3], 0);
         assert_eq!(graded.get_pixel(2, 0)[3], 127);
+    }
+
+    #[test]
+    #[ignore = "requires Blender and a working display or xvfb-run"]
+    fn blender_worker_matches_standalone_render() {
+        tier1::ux::init();
+        crate::env_check::probe_environment();
+        let stl = b"solid triangle\nfacet normal 0 0 1\nouter loop\n\
+                    vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n\
+                    endloop\nendfacet\nendsolid triangle\n";
+        let actual = super::run_blender_geometry_handler(&mut std::io::Cursor::new(stl), "stl")
+            .expect("render with Blender worker");
+        let expected = super::run_blender_standalone(&mut std::io::Cursor::new(stl), "stl")
+            .expect("render with standalone Blender");
+        assert_eq!(actual.renderer, expected.renderer);
+        assert_eq!(actual.image.to_rgba8(), expected.image.to_rgba8());
     }
 
     #[test]

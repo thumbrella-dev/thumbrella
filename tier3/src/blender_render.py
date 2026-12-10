@@ -182,8 +182,15 @@ def main():
               flush=True)
     elif len(args) == 4 and args[0] == "render":
         render(*args[1:])
+    elif len(args) == 2 and args[0] == "standby":
+        with open(args[1], "w", encoding="utf-8") as ready:
+            ready.write("ready\n")
+        request = json.loads(sys.stdin.readline())
+        if not isinstance(request, list) or len(request) != 3:
+            raise RuntimeError("Expected render INPUT OUTPUT EXTENSION")
+        render(*request)
     else:
-        raise RuntimeError("Expected probe or render INPUT OUTPUT EXTENSION")
+        raise RuntimeError("Expected probe, standby READY, or render INPUT OUTPUT EXTENSION")
 
 
 if __name__ == "__main__":

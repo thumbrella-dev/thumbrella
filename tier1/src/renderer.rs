@@ -62,6 +62,11 @@ pub trait RenderCook: Send {
     /// `Content-Length` reported by the server, if available.
     fn content_length(&self) -> Option<u64>;
 
+    /// Whether the complete source has already been buffered in memory.
+    fn source_is_buffered(&self) -> bool {
+        false
+    }
+
     /// `User-Agent` used for outbound source fetches.
     ///
     /// Renderers that fetch the source themselves (instead of reading it

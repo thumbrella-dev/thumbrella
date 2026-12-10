@@ -395,26 +395,42 @@ fn parse_libreoffice_version(banner: &str) -> Option<(u32, u32)> {
 /// Every run gets its own profile directory inside the arena (a shared
 /// profile would serialise concurrent conversions on a lock file) and a
 /// scratch `HOME`, so nothing escapes the arena.
-fn soffice_png(arena: &ScratchArena, input: &Path) -> Result<DynamicImage, String> {
+fn soffice_png(
+    arena: &ScratchArena,
+    input: &Path,
+    worker: &mut Option<OfficeWorker>,
+) -> Result<DynamicImage, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(mut worker) = worker.take() {
+        let deadline = std::time::Instant::now() + crate::sandbox::office().timeout;
+        match worker.wait_ready() {
+            Ok(()) => return worker.convert(arena, input, deadline),
+            Err(error) => {
+                drop(worker);
+                if std::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                tier1::ux::get().warn_message(&format!(
+                    "soffice parallel startup failed; using standalone renderer: {error}"
+                ));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = worker;
+    soffice_png_standalone(arena, input)
+}
+
+fn soffice_png_standalone(arena: &ScratchArena, input: &Path) -> Result<DynamicImage, String> {
     let out_dir = arena.output_path("d");
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("create output dir: {e}"))?;
-    let profile = arena.root().join("lo_profile");
 
-    let mut cmd = Command::new("soffice");
-    cmd.arg("--headless")
-        .arg("--invisible")
-        .arg("--norestore")
-        .arg("--nolockcheck")
-        .arg("--nodefault")
-        .arg("--nologo")
-        .arg("--nofirststartwizard")
-        .arg(format!("-env:UserInstallation=file://{}", profile.display()))
-        .arg("--convert-to")
+    let mut cmd = soffice_command(arena);
+    cmd.arg("--convert-to")
         .arg("png")
         .arg("--outdir")
         .arg(&out_dir)
         .arg(input)
-        .env("HOME", arena.root())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -438,6 +454,173 @@ fn soffice_png(arena: &ScratchArena, input: &Path) -> Result<DynamicImage, Strin
 
     let png = arena.read_output(&png_path).map_err(|e| format!("read output: {e}"))?;
     image::load_from_memory(&png).map_err(|e| format!("decode PNG output: {e}"))
+}
+
+fn soffice_command(arena: &ScratchArena) -> Command {
+    let profile = arena.root().join("lo_profile");
+    let mut cmd = Command::new("soffice");
+    cmd.args([
+        "--headless",
+        "--invisible",
+        "--norestore",
+        "--nolockcheck",
+        "--nodefault",
+        "--nologo",
+        "--nofirststartwizard",
+    ])
+    .arg(format!("-env:UserInstallation=file://{}", profile.display()))
+    .env("HOME", arena.root());
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+struct OfficeWorker {
+    child: crate::sandbox::RunningChild,
+    socket: std::path::PathBuf,
+    stdout: std::path::PathBuf,
+    stderr: std::path::PathBuf,
+    started: std::time::Instant,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct OfficeWorker;
+
+#[cfg(target_os = "linux")]
+impl OfficeWorker {
+    fn start(arena: &ScratchArena) -> Result<Self, String> {
+        use std::process::Stdio;
+
+        let name = arena
+            .root()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid scratch directory name")?;
+        let name = format!("tbr-{name}");
+        // LibreOffice's Linux named-pipe transport creates this Unix socket.
+        let socket =
+            std::path::PathBuf::from(format!("/tmp/OSL_PIPE_{}_{name}", unsafe { libc::geteuid() }));
+        match std::fs::symlink_metadata(&socket) {
+            Ok(_) => return Err("LibreOffice readiness socket already exists".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("inspect LibreOffice readiness socket: {error}")),
+        }
+        let stdout = arena.root().join("soffice-stdout");
+        let stderr = arena.root().join("soffice-stderr");
+        let mut cmd = soffice_command(arena);
+        cmd.arg(format!("--accept=pipe,name={name};urp;StarOffice.ComponentContext"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(std::fs::File::create(&stdout).map_err(|e| format!("stdout: {e}"))?))
+            .stderr(Stdio::from(std::fs::File::create(&stderr).map_err(|e| format!("stderr: {e}"))?));
+        let started = std::time::Instant::now();
+        let child = crate::sandbox::RunningChild::spawn(&mut cmd, &crate::sandbox::office())
+            .map_err(|e| format!("start soffice: {e}"))?;
+        if tier1::ux::show_raw_logs() {
+            eprintln!("[tier3] soffice starting while input is staged");
+        }
+        Ok(Self {
+            child,
+            socket,
+            stdout,
+            stderr,
+            started,
+        })
+    }
+
+    fn wait_ready(&mut self) -> Result<(), String> {
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|e| format!("check soffice: {e}"))? {
+                let stderr =
+                    std::fs::read(&self.stderr).map_err(|e| format!("read soffice stderr: {e}"))?;
+                return Err(format!(
+                    "soffice exited before ready: {status}: {}",
+                    String::from_utf8_lossy(&stderr).trim()
+                ));
+            }
+            match std::os::unix::net::UnixStream::connect(&self.socket) {
+                Ok(_) => {
+                    if tier1::ux::show_raw_logs() {
+                        eprintln!("[tier3] soffice ready");
+                    }
+                    return Ok(());
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) => {}
+                Err(error) => return Err(format!("connect to soffice readiness socket: {error}")),
+            }
+            if self.started.elapsed() >= crate::sandbox::office().timeout {
+                return Err("soffice startup timed out".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn convert(
+        &mut self,
+        arena: &ScratchArena,
+        input: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<DynamicImage, String> {
+        let out_dir = arena.output_path("d");
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("create output dir: {e}"))?;
+        let mut cmd = soffice_command(arena);
+        // Forward the conversion to the isolated profile and let it exit.
+        cmd.arg("--unaccept=all")
+            .arg("--convert-to")
+            .arg("png")
+            .arg("--outdir")
+            .arg(&out_dir)
+            .arg(input)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if tier1::ux::show_raw_logs() {
+            eprintln!("[tier3] soffice dispatched");
+        }
+        let mut config = crate::sandbox::office();
+        config.timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        if config.timeout.is_zero() {
+            return Err("soffice render timed out".into());
+        }
+        let dispatch =
+            crate::sandbox::output(&mut cmd, &config).map_err(|e| format!("dispatch soffice: {e}"))?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("soffice render timed out".into());
+        }
+        let status = self.child.wait(remaining).map_err(|e| format!("wait for soffice: {e}"))?;
+        let stdout = std::fs::read(&self.stdout).map_err(|e| format!("read soffice stdout: {e}"))?;
+        let stderr = std::fs::read(&self.stderr).map_err(|e| format!("read soffice stderr: {e}"))?;
+        let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("input");
+        let png_path = out_dir.join(format!("{stem}.png"));
+        if !dispatch.status.success() || !status.success() || !png_path.exists() {
+            return Err(format!(
+                "soffice dispatch {} / worker {}: {} {} {} {}",
+                dispatch.status,
+                status,
+                String::from_utf8_lossy(&dispatch.stderr).trim(),
+                String::from_utf8_lossy(&dispatch.stdout).trim(),
+                String::from_utf8_lossy(&stderr).trim(),
+                String::from_utf8_lossy(&stdout).trim()
+            ));
+        }
+        let png = arena.read_output(&png_path).map_err(|e| format!("read output: {e}"))?;
+        image::load_from_memory(&png).map_err(|e| format!("decode PNG output: {e}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OfficeWorker {
+    fn drop(&mut self) {
+        self.child.stop();
+        if let Err(error) = std::fs::remove_file(&self.socket)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("[tier3] remove soffice readiness socket: {error}");
+        }
+    }
 }
 
 /// Pixel density of soffice's PNG export.
@@ -523,12 +706,17 @@ fn wrap_metafile(ext: &str, data: &[u8]) -> Option<(String, u32, u32)> {
 }
 
 /// Render an EMF/WMF thumbnail through soffice, cropped to the picture.
-fn render_metafile(arena: &ScratchArena, ext: &str, data: &[u8]) -> Result<DynamicImage, String> {
+fn render_metafile(
+    arena: &ScratchArena,
+    ext: &str,
+    data: &[u8],
+    worker: &mut Option<OfficeWorker>,
+) -> Result<DynamicImage, String> {
     let (fodg, w, h) = wrap_metafile(ext, data).ok_or("unrecognised metafile header")?;
     let staged = arena
         .stage_bytes(fodg.as_bytes(), "thumbnail.fodg")
         .map_err(|e| format!("stage thumbnail: {e}"))?;
-    let page = soffice_png(arena, &staged)?;
+    let page = soffice_png(arena, &staged, worker)?;
     Ok(page.crop_imm(0, 0, w.min(page.width()), h.min(page.height())))
 }
 
@@ -544,10 +732,36 @@ fn output(image: DynamicImage, renderer: &str, pages: Option<u32>) -> RenderOutp
 
 /// Render the first page of an office document.  `ext` is the pipeline's
 /// canonical extension; the container type is sniffed from the bytes.
-pub fn run_office_handler(
+pub fn run_office_handler(reader: &mut dyn tier1::ReadSeek, ext: &str) -> Result<RenderOutput, String> {
+    run_office_handler_with_startup(reader, ext, true)
+}
+
+pub(crate) fn run_office_handler_with_startup(
     reader: &mut dyn tier1::ReadSeek,
     ext: &str,
+    parallel_start: bool,
 ) -> Result<RenderOutput, String> {
+    tier1::ux::init();
+    let arena = ScratchArena::new(2 * MAX_DOCUMENT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let mut worker = if parallel_start {
+        match OfficeWorker::start(&arena) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                tier1::ux::get().warn_message(&format!(
+                    "soffice parallel startup failed; using standalone renderer: {error}"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut worker = {
+        let _ = parallel_start;
+        None
+    };
     reader.seek(std::io::SeekFrom::Start(0)).map_err(|e| format!("rewind input: {e}"))?;
     let mut bytes = Vec::new();
     reader
@@ -565,15 +779,14 @@ pub fn run_office_handler(
     };
     let pages = scrape_pages(&bytes, container, archive.as_mut(), ext);
 
-    let arena = ScratchArena::new(2 * MAX_DOCUMENT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
-
     if matches!(ext, "emf" | "wmf") {
         let image = if metafile_size_mm(ext, &bytes).is_some() {
-            render_metafile(&arena, ext, &bytes)?
+            render_metafile(&arena, ext, &bytes, &mut worker)?
         } else {
-            let staged = arena.stage_bytes(&bytes, &staged_name(ext, container))
+            let staged = arena
+                .stage_bytes(&bytes, &staged_name(ext, container))
                 .map_err(|e| format!("stage input: {e}"))?;
-            soffice_png(&arena, &staged)?
+            soffice_png(&arena, &staged, &mut worker)?
         };
         return Ok(output(image, "soffice", None));
     }
@@ -584,7 +797,7 @@ pub fn run_office_handler(
             return Ok(output(img, "office/thumbnail", pages));
         }
         if let Some((meta_ext, data)) = vector {
-            match render_metafile(&arena, meta_ext, &data) {
+            match render_metafile(&arena, meta_ext, &data, &mut worker) {
                 Ok(img) => return Ok(output(img, "soffice/thumbnail", pages)),
                 // A broken placeholder should not sink the whole render.
                 Err(e) => {
@@ -599,7 +812,7 @@ pub fn run_office_handler(
     let staged = arena
         .stage_bytes(&bytes, &staged_name(ext, container))
         .map_err(|e| format!("stage input: {e}"))?;
-    let img = soffice_png(&arena, &staged)?;
+    let img = soffice_png(&arena, &staged, &mut worker)?;
     Ok(output(img, "soffice", pages))
 }
 
@@ -607,6 +820,124 @@ pub fn run_office_handler(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn office_starts_before_input_finishes_reading() {
+        use std::io::{Read, Seek};
+        use std::time::{Duration, Instant};
+
+        if which::which("soffice").is_err() {
+            eprintln!("skipping office overlap test: soffice not installed");
+            return;
+        }
+        const CHILD_ROOT: &str = "THUMBRELLA_TEST_OFFICE_SCRATCH";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            struct WaitingReader {
+                root: std::path::PathBuf,
+                data: Cursor<Vec<u8>>,
+                checked: bool,
+            }
+            impl Read for WaitingReader {
+                fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                    if !self.checked {
+                        let deadline = Instant::now() + Duration::from_secs(90);
+                        loop {
+                            let arena = std::fs::read_dir(&self.root)?
+                                .next()
+                                .ok_or_else(|| std::io::Error::other("missing scratch arena"))??;
+                            let name = arena.file_name();
+                            let socket = format!(
+                                "/tmp/OSL_PIPE_{}_tbr-{}",
+                                unsafe { libc::geteuid() },
+                                name.to_string_lossy()
+                            );
+                            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                return Err(std::io::Error::other("soffice did not start during read"));
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        self.checked = true;
+                    }
+                    self.data.read(buf)
+                }
+            }
+            impl Seek for WaitingReader {
+                fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                    self.data.seek(pos)
+                }
+            }
+            let mut reader = WaitingReader {
+                root: root.into(),
+                data: Cursor::new(b"{\\rtf1\\ansi Parallel startup test}".to_vec()),
+                checked: false,
+            };
+            let result = run_office_handler(&mut reader, "rtf").unwrap();
+            assert!(reader.checked);
+            assert_eq!(result.renderer.as_deref(), Some("soffice"));
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "office::tests::office_starts_before_input_finishes_reading",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, root.path())
+            .env("TBR_SCRATCH", root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ready_worker_matches_standalone_and_closes_after_one_conversion() {
+        if which::which("soffice").is_err() {
+            eprintln!("skipping office worker test: soffice not installed");
+            return;
+        }
+        tier1::ux::init();
+        let arena = ScratchArena::new(1024 * 1024).unwrap();
+        let mut worker = OfficeWorker::start(&arena).unwrap();
+        worker.wait_ready().unwrap();
+        let socket = worker.socket.clone();
+        let input = arena.stage_bytes(b"Parallel startup test\n", "document.txt").unwrap();
+        let deadline = std::time::Instant::now() + crate::sandbox::office().timeout;
+        let actual = worker.convert(&arena, &input, deadline).unwrap();
+        assert!(worker.child.try_wait().unwrap().is_some());
+        drop(worker);
+        assert!(!socket.exists());
+
+        let standalone_arena = ScratchArena::new(1024 * 1024).unwrap();
+        let standalone_input =
+            standalone_arena.stage_bytes(b"Parallel startup test\n", "document.txt").unwrap();
+        let expected = soffice_png_standalone(&standalone_arena, &standalone_input).unwrap();
+        assert_eq!(actual.to_rgba8(), expected.to_rgba8());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unused_office_worker_is_stopped_and_its_socket_removed() {
+        if which::which("soffice").is_err() {
+            eprintln!("skipping office worker test: soffice not installed");
+            return;
+        }
+        tier1::ux::init();
+        let arena = ScratchArena::new(1024 * 1024).unwrap();
+        let mut worker = OfficeWorker::start(&arena).unwrap();
+        worker.wait_ready().unwrap();
+        let socket = worker.socket.clone();
+        assert!(socket.exists());
+        drop(worker);
+        assert!(!socket.exists());
+    }
 
     fn build_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));

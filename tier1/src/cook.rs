@@ -1741,6 +1741,9 @@ impl<S: HttpStream + Send + 'static> crate::renderer::RenderCook for ThumbCook<S
     fn content_length(&self) -> Option<u64> {
         self.http_len()
     }
+    fn source_is_buffered(&self) -> bool {
+        self.http_buf.as_ref().is_some_and(|buf| buf.is_fully_buffered())
+    }
     fn user_agent(&self) -> &str {
         &self.runtime.user_agent
     }

@@ -181,73 +181,79 @@ pub async fn render(cook: &mut dyn RenderCook, ext: &str) -> bool {
 /// browser requests completed by the accounting read after the screenshot;
 /// local pages report zero (see the accounting comment in the body).
 fn snapshot(url: &str) -> Result<(DynamicImage, Result<u64, String>), String> {
-    let arena = ScratchArena::new(MAX_SNAPSHOT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
-    let work_dir = arena.root();
-
-    let session = format!(
-        "thumbrella-{}-{}",
-        std::process::id(),
-        SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
-    // Declared after the arena so the browser closes before the directory
-    // disappears under it.
-    let _guard = SessionGuard {
-        session: session.clone(),
-        dir: work_dir.to_path_buf(),
-    };
-
-    // The viewport is applied at launch, not after the page has loaded.  That
-    // removes a CLI invocation, and more importantly it means the first layout
-    // and first paint already happen at the final size: scripts that read the
-    // window size on load see 1000x800 instead of the CLI default, and the page
-    // never reflows underneath a screenshot.
-    //
-    // Local pages (and MHTML archives, which are self-contained pages) arrive
-    // as `file:` URLs, which the CLI blocks unless the session opts in.  The
-    // allowance is scoped to those renders so remote pages keep the stricter
-    // default.
     let local = url.starts_with("file://");
-    let launch = launch_config(local);
-    let viewport_config = arena
-        .stage_bytes(launch.as_bytes(), "cli.config.json")
-        .map_err(|e| format!("stage launch config: {e}"))?;
-    let config = viewport_config.to_str().ok_or("non-UTF-8 config path")?;
+    let browser = BrowserSession::start(local)?;
+    browser.snapshot(url, local)
+}
 
-    // `--idle-timeout` reuses the render deadline: the daemon is spawned
-    // detached, so it can outlive the process group we kill on timeout.
-    let idle = idle_timeout_arg();
+struct BrowserSession {
+    // Close the detached browser before the scratch directory is removed.
+    guard: SessionGuard,
+    arena: ScratchArena,
+}
 
-    let out_path = arena.output_path("png");
-    let out_str = out_path.to_str().ok_or("non-UTF-8 scratch path")?;
+impl BrowserSession {
+    fn start(local: bool) -> Result<Self, String> {
+        let arena = ScratchArena::new(MAX_SNAPSHOT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
+        let work_dir = arena.root();
 
-    let args = open_args("about:blank", &idle, Some(config));
-    run_cli(work_dir, &session, "open", &args)?;
+        let session = format!(
+            "thumbrella-{}-{}",
+            std::process::id(),
+            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let guard = SessionGuard {
+            session: session.clone(),
+            dir: work_dir.to_path_buf(),
+        };
 
-    // Network accounting starts before the navigation so every request is
-    // observed.  It is skipped for local URLs: Chromium's MHTML loader never
-    // answers `page.evaluate` for an archive opened from `file:`, so a read
-    // afterwards blocks until the session deadline expires and a five second
-    // render turns into a thirty-five second one.  A local page is also served
-    // from a file whose bytes tier 1 measures directly, so the browser rarely
-    // has network bytes worth reporting - skipping the read there trades that
-    // number for a predictable render time.
-    let accounting_started = if local {
-        None
-    } else {
-        Some(run_cli(work_dir, &session, "run-code", &[START_NETWORK_ACCOUNTING]))
-    };
+        // Configure the viewport at launch so page scripts see the final size.
+        // Local pages need an explicit file access allowance.
+        let launch = launch_config(local);
+        let viewport_config = arena
+            .stage_bytes(launch.as_bytes(), "cli.config.json")
+            .map_err(|e| format!("stage launch config: {e}"))?;
+        let config = viewport_config.to_str().ok_or("non-UTF-8 config path")?;
 
-    run_cli(work_dir, &session, "goto", &[url])?;
-    run_cli(work_dir, &session, "screenshot", &["--filename", out_str, "--type", "png"])?;
-    let browser_bytes = match accounting_started {
-        None => Ok(0),
-        Some(Err(error)) => Err(error),
-        Some(Ok(_)) => read_network_accounting(work_dir, &session),
-    };
+        // The daemon is detached, so bound its lifetime if cleanup fails.
+        let idle = idle_timeout_arg();
+        let args = open_args("about:blank", &idle, Some(config));
+        run_cli(work_dir, &session, "open", &args)?;
+        Ok(Self { guard, arena })
+    }
 
-    let bytes = arena.read_output(&out_path).map_err(|e| format!("read screenshot: {e}"))?;
-    let image = image::load_from_memory(&bytes).map_err(|e| format!("decode screenshot: {e}"))?;
-    Ok((image, browser_bytes))
+    fn snapshot(&self, url: &str, local: bool) -> Result<(DynamicImage, Result<u64, String>), String> {
+        let work_dir = self.arena.root();
+        let session = &self.guard.session;
+        let out_path = self.arena.output_path("png");
+        let out_str = out_path.to_str().ok_or("non-UTF-8 scratch path")?;
+
+        // Network accounting starts before the navigation so every request is
+        // observed.  It is skipped for local URLs: Chromium's MHTML loader never
+        // answers `page.evaluate` for an archive opened from `file:`, so a read
+        // afterwards blocks until the session deadline expires and a five second
+        // render turns into a thirty-five second one.  A local page is also served
+        // from a file whose bytes tier 1 measures directly, so the browser rarely
+        // has network bytes worth reporting - skipping the read there trades that
+        // number for a predictable render time.
+        let accounting_started = if local {
+            None
+        } else {
+            Some(run_cli(work_dir, session, "run-code", &[START_NETWORK_ACCOUNTING]))
+        };
+
+        run_cli(work_dir, session, "goto", &[url])?;
+        run_cli(work_dir, session, "screenshot", &["--filename", out_str, "--type", "png"])?;
+        let browser_bytes = match accounting_started {
+            None => Ok(0),
+            Some(Err(error)) => Err(error),
+            Some(Ok(_)) => read_network_accounting(work_dir, session),
+        };
+
+        let bytes = self.arena.read_output(&out_path).map_err(|e| format!("read screenshot: {e}"))?;
+        let image = image::load_from_memory(&bytes).map_err(|e| format!("decode screenshot: {e}"))?;
+        Ok((image, browser_bytes))
+    }
 }
 
 /// Browser session guard - closes the session even when a step fails.

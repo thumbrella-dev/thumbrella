@@ -165,6 +165,74 @@ pub fn browser_accounting() -> SandboxConfig {
 /// exit; the cost is a few hundred wake-ups per render.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
+/// A sandboxed subprocess whose startup and request dispatch are separate.
+///
+/// The caller configures its standard streams before spawning. Dropping this
+/// guard stops the process group and reaps the direct child.
+pub(crate) struct RunningChild {
+    child: std::process::Child,
+}
+
+impl RunningChild {
+    pub(crate) fn spawn(cmd: &mut Command, config: &SandboxConfig) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        apply(cmd, config);
+        Ok(Self { child: cmd.spawn()? })
+    }
+
+    pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub(crate) fn wait(&mut self, timeout: Duration) -> std::io::Result<std::process::ExitStatus> {
+        if timeout.is_zero() {
+            return self.child.wait();
+        }
+        match wait_with_deadline(&mut self.child, timeout)? {
+            Some(status) => Ok(status),
+            None => {
+                self.stop();
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("subprocess timed out after {} seconds", timeout.as_secs_f64()),
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // A graceful group termination lets launchers reap their children.
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGTERM);
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.kill();
+        if !matches!(wait_with_deadline(&mut self.child, Duration::from_millis(500)), Ok(Some(_))) {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Run a configured command and enforce its wall-clock deadline.
 ///
 /// Captured stdout and stderr are drained concurrently so a noisy renderer
@@ -375,6 +443,25 @@ fn set_rlimit(resource: u32, soft: u64, hard: u64) -> std::io::Result<()> {
 #[cfg(unix)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_child_timeout_and_drop_reap_process() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 10"]).stdin(std::process::Stdio::null());
+        let mut child = RunningChild::spawn(&mut command, &SandboxConfig::default()).unwrap();
+        assert_eq!(
+            child.wait(Duration::from_millis(50)).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(child.try_wait().unwrap().is_some());
+
+        let mut child = RunningChild::spawn(&mut command, &SandboxConfig::default()).unwrap();
+        let pid = child.child.id();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(child);
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
 
     #[test]
     fn output_terminates_timed_out_child() {
