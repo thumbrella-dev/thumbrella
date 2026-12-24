@@ -39,10 +39,9 @@ async fn main() {
     use tier1::dispatch::extensions_for;
 
     // Blender is preferred for self-contained scenes (blend, abc), USD,
-    // glTF/GLB (best material fidelity), and the remaining interchange formats
-    // whose importers we want Blender to own (dae, ply).  F3D stays registered
-    // as the fallback for every extension it supports.  OBJ, STL, and FBX skip
-    // Blender because F3D renders their materials well and starts far faster.
+    // glTF/GLB (best material fidelity), and interchange formats including
+    // FBX, DAE and PLY.  F3D stays registered as the fallback for every
+    // extension it supports; the manifest decides the priority for each format.
     tier3::env_check::register_handler(tier3::env_check::HandlerDecl {
         name: "blender",
         category: "geometry",
@@ -128,6 +127,32 @@ async fn main() {
 
     //  Probe the environment
     let env_report = tier3::env_check::probe_environment();
+    let pool_config = tier3::pool::Config::from_env();
+    let command = std::env::args().nth(1);
+    if command.as_deref() == Some("check") {
+        let mut problems = Vec::new();
+        match &pool_config {
+            Ok(config) => {
+                let missing = config.missing(&env_report);
+                for (tool, count) in config.entries() {
+                    if !missing.iter().any(|error| error.starts_with(&format!("TBR_POOL: {tool} "))) {
+                        tier1::check::register_check_notes(vec![format!("TBR_POOL: {count}*{tool} (available)")]);
+                    }
+                }
+                problems.extend(missing);
+            }
+            Err(error) => problems.push(error.clone()),
+        }
+        tier1::check::register_check_notes(problems.clone());
+        tier1::check::register_check_errors(problems);
+    } else if let Err(error) = &pool_config {
+        tier1::ux::init().fatal(error, "Use comma-separated blender, soffice or playwright-cli, optionally prefixed with N*");
+    } else if command.as_deref() == Some("serve") && tier3_env.is_none() {
+        tier1::ux::init();
+        if let Ok(config) = &pool_config {
+            tier3::pool::configure(config, &env_report);
+        }
+    }
 
     //  Populate tier 1's tier-3 format-availability registry
     // Collect all extensions from handlers whose backend executable was found
@@ -199,7 +224,7 @@ async fn main() {
         tier1::check::register_check_notes(notes);
     }
 
-    tier1::cli::run_with_hook(3, |rt| async move {
+    tier1::cli::run_with_server_ready_hook(3, |rt| async move {
         let rt = if tier3_env.is_none() {
             tier1::with_renderer(rt, tier3::Tier3Renderer::shared())
         } else if tier2_env.is_none() {
@@ -212,8 +237,9 @@ async fn main() {
         } else {
             rt
         }
-    })
+    }, tier3::pool::start_initial)
     .await;
+    tier3::pool::shutdown();
 }
 
 /// Representative headline format per external tool that tier 3 needs.

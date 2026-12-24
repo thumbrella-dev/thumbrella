@@ -125,6 +125,7 @@ impl InProcessRenderer for Tier3Renderer {
         cook: &'a mut dyn RenderCook,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
+            let _request = crate::pool::request_active();
             let kind = cook.media_kind();
             let ext = cook.media_extension().unwrap_or("?").to_string();
             let cl = cook.content_length();
@@ -1375,7 +1376,8 @@ async fn render_geometry_tier3(cook: &mut dyn RenderCook, ext: &str) -> bool {
     let ext = ext.to_string();
     let result = tokio::task::spawn_blocking(move || {
         try_geometry_handlers(&handlers, |handler| match handler.name {
-            "blender" if parallel_start => run_blender_geometry_handler(&mut *reader, &ext),
+            "blender" if parallel_start || crate::pool::configured(crate::pool::Tool::Blender) =>
+                run_blender_geometry_handler_with_startup(&mut *reader, &ext, parallel_start),
             "blender" => run_blender_standalone(&mut *reader, &ext),
             "f3d" => run_f3d_geometry_handler(&mut *reader, &ext),
             "usdz" => run_usdz_via_obj_handler(&mut *reader, &ext),
@@ -1408,15 +1410,18 @@ fn try_geometry_handlers(
     Err(errors.join("; "))
 }
 
-fn run_blender_geometry_handler(
+fn run_blender_geometry_handler_with_startup(
     reader: &mut dyn tier1::ReadSeek,
     ext: &str,
+    parallel_start: bool,
 ) -> Result<RenderOutput, String> {
     let arena = ScratchArena::new(100 * 1024 * 1024).map_err(|e| format!("scratch arena: {e}"))?;
-    let script = arena
-        .stage_bytes(BLENDER_RENDER_PY.as_bytes(), "blender_render.py")
-        .map_err(|e| format!("stage Blender script: {e}"))?;
-    let mut worker = match BlenderWorker::start(&arena, &script) {
+    let mut lease = crate::pool::acquire(crate::pool::Tool::Blender);
+    let mut worker = if let Some(worker) = lease.as_mut().and_then(|lease| lease.take()) {
+        worker.into_blender()
+    } else if !parallel_start {
+        return run_blender_standalone(reader, ext);
+    } else { match BlenderWorker::start() {
         Ok(worker) => worker,
         Err(error) => {
             tier1::ux::get().warn_message(&format!(
@@ -1424,7 +1429,7 @@ fn run_blender_geometry_handler(
             ));
             return run_blender_standalone(reader, ext);
         }
-    };
+    }};
 
     reader.seek(std::io::SeekFrom::Start(0)).map_err(|e| format!("rewind input: {e}"))?;
     let input = arena
@@ -1456,8 +1461,9 @@ fn run_blender_geometry_handler(
     finish_blender_render(&arena, &image, has_appearance)
 }
 
-struct BlenderWorker {
+pub(crate) struct BlenderWorker {
     child: crate::sandbox::RunningChild,
+    _arena: ScratchArena,
     ready: std::path::PathBuf,
     stdout: std::path::PathBuf,
     stderr: std::path::PathBuf,
@@ -1465,13 +1471,16 @@ struct BlenderWorker {
 }
 
 impl BlenderWorker {
-    fn start(arena: &ScratchArena, script: &std::path::Path) -> Result<Self, String> {
+    pub(crate) fn start() -> Result<Self, String> {
         use std::process::Stdio;
 
+        let arena = ScratchArena::new(100 * 1024 * 1024).map_err(|e| format!("scratch arena: {e}"))?;
+        let script = arena.stage_bytes(BLENDER_RENDER_PY.as_bytes(), "blender_render.py")
+            .map_err(|e| format!("stage Blender script: {e}"))?;
         let ready = arena.root().join("blender-ready");
         let stdout = arena.root().join("blender-stdout");
         let stderr = arena.root().join("blender-stderr");
-        let mut cmd = crate::blender::command(script, arena)
+        let mut cmd = crate::blender::command(&script, &arena)
             .map_err(|e| format!("prepare Blender command: {e}"))?;
         cmd.args(["--", "standby"])
             .arg(&ready)
@@ -1484,6 +1493,7 @@ impl BlenderWorker {
         tbr_debug!("[tier3] Blender starting while input is staged");
         Ok(Self {
             child,
+            _arena: arena,
             ready,
             stdout,
             stderr,
@@ -1491,7 +1501,15 @@ impl BlenderWorker {
         })
     }
 
-    fn wait_ready(&mut self) -> Result<(), String> {
+    pub(crate) fn start_pooled() -> Result<Self, String> {
+        Self::start()
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(crate) fn wait_ready(&mut self) -> Result<(), String> {
         loop {
             if let Some(status) = self.child.try_wait().map_err(|e| format!("check Blender: {e}"))? {
                 let stderr =
@@ -2176,7 +2194,7 @@ mod tests {
         let stl = b"solid triangle\nfacet normal 0 0 1\nouter loop\n\
                     vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n\
                     endloop\nendfacet\nendsolid triangle\n";
-        let actual = super::run_blender_geometry_handler(&mut std::io::Cursor::new(stl), "stl")
+        let actual = super::run_blender_geometry_handler_with_startup(&mut std::io::Cursor::new(stl), "stl", true)
             .expect("render with Blender worker");
         let expected = super::run_blender_standalone(&mut std::io::Cursor::new(stl), "stl")
             .expect("render with standalone Blender");

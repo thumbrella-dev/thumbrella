@@ -474,8 +474,9 @@ fn soffice_command(arena: &ScratchArena) -> Command {
 }
 
 #[cfg(target_os = "linux")]
-struct OfficeWorker {
+pub(crate) struct OfficeWorker {
     child: crate::sandbox::RunningChild,
+    arena: ScratchArena,
     socket: std::path::PathBuf,
     stdout: std::path::PathBuf,
     stderr: std::path::PathBuf,
@@ -483,13 +484,14 @@ struct OfficeWorker {
 }
 
 #[cfg(not(target_os = "linux"))]
-struct OfficeWorker;
+pub(crate) struct OfficeWorker;
 
 #[cfg(target_os = "linux")]
 impl OfficeWorker {
-    fn start(arena: &ScratchArena) -> Result<Self, String> {
+    pub(crate) fn start() -> Result<Self, String> {
         use std::process::Stdio;
 
+        let arena = ScratchArena::new(2 * MAX_DOCUMENT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
         let name = arena
             .root()
             .file_name()
@@ -506,7 +508,7 @@ impl OfficeWorker {
         }
         let stdout = arena.root().join("soffice-stdout");
         let stderr = arena.root().join("soffice-stderr");
-        let mut cmd = soffice_command(arena);
+        let mut cmd = soffice_command(&arena);
         cmd.arg(format!("--accept=pipe,name={name};urp;StarOffice.ComponentContext"))
             .stdin(Stdio::null())
             .stdout(Stdio::from(std::fs::File::create(&stdout).map_err(|e| format!("stdout: {e}"))?))
@@ -519,6 +521,7 @@ impl OfficeWorker {
         }
         Ok(Self {
             child,
+            arena,
             socket,
             stdout,
             stderr,
@@ -526,7 +529,15 @@ impl OfficeWorker {
         })
     }
 
-    fn wait_ready(&mut self) -> Result<(), String> {
+    pub(crate) fn start_pooled() -> Result<Self, String> {
+        Self::start()
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(crate) fn wait_ready(&mut self) -> Result<(), String> {
         loop {
             if let Some(status) = self.child.try_wait().map_err(|e| format!("check soffice: {e}"))? {
                 let stderr =
@@ -557,7 +568,7 @@ impl OfficeWorker {
         }
     }
 
-    fn convert(
+    pub(crate) fn convert(
         &mut self,
         arena: &ScratchArena,
         input: &Path,
@@ -565,7 +576,7 @@ impl OfficeWorker {
     ) -> Result<DynamicImage, String> {
         let out_dir = arena.output_path("d");
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("create output dir: {e}"))?;
-        let mut cmd = soffice_command(arena);
+        let mut cmd = soffice_command(&self.arena);
         // Forward the conversion to the isolated profile and let it exit.
         cmd.arg("--unaccept=all")
             .arg("--convert-to")
@@ -609,6 +620,13 @@ impl OfficeWorker {
         let png = arena.read_output(&png_path).map_err(|e| format!("read output: {e}"))?;
         image::load_from_memory(&png).map_err(|e| format!("decode PNG output: {e}"))
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl OfficeWorker {
+    pub(crate) fn start_pooled() -> Result<Self, String> { Err("soffice hot pool requires Linux".into()) }
+    pub(crate) fn wait_ready(&mut self) -> Result<(), String> { Ok(()) }
+    pub(crate) fn is_alive(&mut self) -> bool { false }
 }
 
 #[cfg(target_os = "linux")]
@@ -743,9 +761,12 @@ pub(crate) fn run_office_handler_with_startup(
 ) -> Result<RenderOutput, String> {
     tier1::ux::init();
     let arena = ScratchArena::new(2 * MAX_DOCUMENT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
+    let mut lease = crate::pool::acquire(crate::pool::Tool::Office);
     #[cfg(target_os = "linux")]
-    let mut worker = if parallel_start {
-        match OfficeWorker::start(&arena) {
+    let mut worker = if let Some(worker) = lease.as_mut().and_then(|lease| lease.take()) {
+        Some(worker.into_office())
+    } else if parallel_start {
+        match OfficeWorker::start() {
             Ok(worker) => Some(worker),
             Err(error) => {
                 tier1::ux::get().warn_message(&format!(
@@ -843,24 +864,23 @@ mod tests {
                     if !self.checked {
                         let deadline = Instant::now() + Duration::from_secs(90);
                         loop {
-                            let arena = std::fs::read_dir(&self.root)?
-                                .next()
-                                .ok_or_else(|| std::io::Error::other("missing scratch arena"))??;
-                            let name = arena.file_name();
-                            let socket = format!(
-                                "/tmp/OSL_PIPE_{}_tbr-{}",
-                                unsafe { libc::geteuid() },
-                                name.to_string_lossy()
-                            );
-                            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
-                                break;
+                            for arena in std::fs::read_dir(&self.root)? {
+                                let name = arena?.file_name();
+                                let socket = format!(
+                                    "/tmp/OSL_PIPE_{}_tbr-{}",
+                                    unsafe { libc::geteuid() },
+                                    name.to_string_lossy()
+                                );
+                                if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+                                    self.checked = true;
+                                    return self.data.read(buf);
+                                }
                             }
                             if Instant::now() >= deadline {
                                 return Err(std::io::Error::other("soffice did not start during read"));
                             }
                             std::thread::sleep(Duration::from_millis(10));
                         }
-                        self.checked = true;
                     }
                     self.data.read(buf)
                 }
@@ -905,7 +925,7 @@ mod tests {
         }
         tier1::ux::init();
         let arena = ScratchArena::new(1024 * 1024).unwrap();
-        let mut worker = OfficeWorker::start(&arena).unwrap();
+        let mut worker = OfficeWorker::start().unwrap();
         worker.wait_ready().unwrap();
         let socket = worker.socket.clone();
         let input = arena.stage_bytes(b"Parallel startup test\n", "document.txt").unwrap();
@@ -930,8 +950,7 @@ mod tests {
             return;
         }
         tier1::ux::init();
-        let arena = ScratchArena::new(1024 * 1024).unwrap();
-        let mut worker = OfficeWorker::start(&arena).unwrap();
+        let mut worker = OfficeWorker::start().unwrap();
         worker.wait_ready().unwrap();
         let socket = worker.socket.clone();
         assert!(socket.exists());

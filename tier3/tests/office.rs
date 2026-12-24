@@ -64,6 +64,89 @@ fn explicit_probe_still_times_out_hung_tools() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn check_reports_pool_configuration_and_unavailable_tools() {
+    let run = |pool: &str, probe: &str| {
+        Command::new(env!("CARGO_BIN_EXE_thumbrella"))
+            .args(["check", "--json"])
+            .env("TBR_POOL", pool)
+            .env("TBR_PROBE", probe)
+            .env_remove("TBR_TIER3")
+            .output().unwrap()
+    };
+    let output = run("2*soffice,blender", "soffice,blender");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let output = run("2*soffice,blender", "soffice");
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["additional_errors"][0].as_str().unwrap().contains("blender is unavailable"));
+    let output = run("f3d", "soffice");
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["additional_errors"][0].as_str().unwrap().contains("unsupported"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn initial_pool_waits_until_after_the_server_listens() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("started");
+    let fake = dir.path().join("soffice");
+    std::fs::write(&fake, "#!/bin/sh\ncase \"$*\" in *--accept=*) printf started > \"$POOL_MARKER\"; sleep 3;; esac\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![dir.path().to_path_buf()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thumbrella"))
+        .arg("serve")
+        .env("TBR_PORT", port.to_string())
+        .env("TBR_POOL", "soffice")
+        .env("TBR_PROBE", "soffice")
+        .env("TBR_LOG", "standard")
+        .env("POOL_MARKER", &marker)
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env_remove("TBR_TIER3")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut server = Server(child);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if line.unwrap().contains("listening") {
+                let _ = tx.send(());
+                break;
+            }
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let listening = Instant::now();
+    assert!(!marker.exists(), "pool started before the listener was ready");
+    while !marker.exists() && listening.elapsed() < Duration::from_secs(5) {
+        assert!(server.0.try_wait().unwrap().is_none(), "server exited");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.exists(), "pool never started");
+    assert!(listening.elapsed() >= Duration::from_millis(450), "pool started before its 500 ms grace period");
+}
+
 fn have_soffice() -> bool {
     which::which("soffice").is_ok()
 }

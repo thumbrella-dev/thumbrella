@@ -30,6 +30,7 @@ mod blender;
 pub mod env_check;
 pub mod html;
 pub mod office;
+pub mod pool;
 pub mod renderer;
 pub mod sandbox;
 pub mod scratch;

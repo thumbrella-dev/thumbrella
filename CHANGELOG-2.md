@@ -2,6 +2,7 @@
 
 ## Development
 
+- Optional hot pool for prestarted processes like Blender and Playwright
 
 ## 2.6.0 - 2026/12/10
 

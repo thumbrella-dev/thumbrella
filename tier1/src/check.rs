@@ -189,6 +189,7 @@ pub fn collect_sections() -> Vec<CheckSection> {
 static FORMAT_TOOLS: std::sync::RwLock<Option<(Vec<String>, Vec<String>)>> =
     std::sync::RwLock::new(None);
 static CHECK_NOTES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+static CHECK_ERRORS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
 
 /// Record the external tools found and missing (for the `formats` output).
 pub fn set_format_tools(found: Vec<String>, missing: Vec<String>) {
@@ -225,6 +226,11 @@ pub fn register_check_notes(notes: Vec<String>) {
 /// Drain footer notes queued for the `check` report.
 pub fn drain_check_notes() -> Vec<String> {
     std::mem::take(&mut *CHECK_NOTES.write().unwrap())
+}
+
+/// Register a higher-tier configuration error that should fail `check`.
+pub fn register_check_errors(errors: Vec<String>) {
+    CHECK_ERRORS.write().unwrap().extend(errors);
 }
 
 /// Full server diagnostic report.
@@ -321,6 +327,10 @@ pub struct CheckReport {
     /// `true` if every required component passed validation.
     /// Optional/unconfigured components do not affect this flag.
     pub healthy: bool,
+
+    /// Higher-tier configuration errors, when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_errors: Vec<String>,
 
     //  Runtime environment
     /// Docker image or container runtime name, if the process appears to be
@@ -447,7 +457,9 @@ pub fn collect(cfg: &crate::config::AppConfig) -> CheckReport {
         Some(_) => Validation::ok(),
     };
 
-    let healthy = !matches!(tier2, TierStatus::Error)
+    let additional_errors = CHECK_ERRORS.read().unwrap().clone();
+    let healthy = additional_errors.is_empty()
+        && !matches!(tier2, TierStatus::Error)
         && !matches!(tier3, TierStatus::Error)
         && !matches!(tier2_validation.status, ValidationStatus::Error)
         && !matches!(tier3_validation.status, ValidationStatus::Error)
@@ -490,6 +502,7 @@ pub fn collect(cfg: &crate::config::AppConfig) -> CheckReport {
         pin_enabled: cfg.pin_ttl_error.is_none() && cfg.pin_ttl_secs > 0,
         pin_validation,
         healthy,
+        additional_errors,
         container_image,
         build_tier: None,
     }

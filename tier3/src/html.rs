@@ -182,18 +182,44 @@ pub async fn render(cook: &mut dyn RenderCook, ext: &str) -> bool {
 /// local pages report zero (see the accounting comment in the body).
 fn snapshot(url: &str) -> Result<(DynamicImage, Result<u64, String>), String> {
     let local = url.starts_with("file://");
+    let mut lease = crate::pool::acquire(crate::pool::Tool::Browser);
+    if let Some(worker) = lease.as_mut().and_then(|lease| lease.take()) {
+        let browser = worker.into_browser();
+        let result = browser.snapshot(url, local);
+        drop(browser);
+        return result;
+    }
     let browser = BrowserSession::start(local)?;
     browser.snapshot(url, local)
 }
 
-struct BrowserSession {
+pub(crate) struct BrowserSession {
     // Close the detached browser before the scratch directory is removed.
     guard: SessionGuard,
     arena: ScratchArena,
+    pid: Option<i32>,
 }
 
 impl BrowserSession {
     fn start(local: bool) -> Result<Self, String> {
+        Self::launch(local, false)
+    }
+
+    pub(crate) fn start_pooled() -> Result<Self, String> {
+        // The pool cannot know which URL will arrive.  The CLI's file guard
+        // only gates explicit navigation; tier 1 authorizes local URLs.
+        Self::launch(true, true)
+    }
+
+    pub(crate) fn is_alive(&mut self) -> bool {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            return unsafe { libc::kill(pid, 0) } == 0;
+        }
+        true
+    }
+
+    fn launch(local: bool, pooled: bool) -> Result<Self, String> {
         let arena = ScratchArena::new(MAX_SNAPSHOT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
         let work_dir = arena.root();
 
@@ -216,10 +242,12 @@ impl BrowserSession {
         let config = viewport_config.to_str().ok_or("non-UTF-8 config path")?;
 
         // The daemon is detached, so bound its lifetime if cleanup fails.
-        let idle = idle_timeout_arg();
+        let idle = if pooled { "0".to_string() } else { idle_timeout_arg() };
         let args = open_args("about:blank", &idle, Some(config));
-        run_cli(work_dir, &session, "open", &args)?;
-        Ok(Self { guard, arena })
+        let opened = run_cli(work_dir, &session, "open", &args)?;
+        let pid = opened.get("pid").and_then(serde_json::Value::as_i64)
+            .and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0);
+        Ok(Self { guard, arena, pid })
     }
 
     fn snapshot(&self, url: &str, local: bool) -> Result<(DynamicImage, Result<u64, String>), String> {
@@ -348,15 +376,30 @@ fn read_network_accounting(dir: &Path, session: &str) -> Result<u64, String> {
 
 fn describe_failure(stderr: &[u8], code: Option<i32>) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with("Error:"))
-        .or_else(|| text.lines().map(str::trim).find(|l| !l.is_empty()))
-        .unwrap_or("exited without output");
+    let lines: Vec<_> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let line = lines.iter().find(|line| line.starts_with("Error:"))
+        .or_else(|| lines.first()).copied().unwrap_or("exited without output");
+    // The CLI wraps daemon failures in a generic first line. Its nested
+    // Playwright error and installation hint are the actionable part.
+    let detail = lines.iter().find(|candidate| {
+        candidate.starts_with("[PlaywrightError:")
+            || candidate.starts_with("PlaywrightError:")
+            || (candidate.starts_with("Error:") && **candidate != line)
+    });
+    let hint = lines.iter().find(|line| line.starts_with("Run ") && line.contains("playwright"));
+    let mut message = line.to_string();
+    if let Some(detail) = detail {
+        message.push_str(": ");
+        message.push_str(detail.trim_start_matches('[').trim_end_matches(':'));
+    }
+    if let Some(hint) = hint {
+        message.push_str(" (");
+        message.push_str(hint.split("] ").next().unwrap_or(hint).trim_end_matches(']'));
+        message.push(')');
+    }
     match code {
-        Some(code) => format!("exit {code}: {line}"),
-        None => line.to_string(),
+        Some(code) => format!("exit {code}: {message}"),
+        None => message,
     }
 }
 
@@ -381,20 +424,28 @@ fn open_args<'a>(url: &'a str, idle: &'a str, config: Option<&'a str>) -> Vec<&'
 /// install.
 ///
 /// `allow_local_files` lifts the CLI's `file:` navigation guard, which local
-/// pages and MHTML archives need.  It is only enabled for those renders.
+/// pages and MHTML archives need.  Pooled sessions enable it at launch because
+/// their eventual URL is unknown; the same browser configuration is used for
+/// pooled and on-demand sessions.
 fn launch_config(allow_local_files: bool) -> String {
     let mut config = serde_json::json!({
-        "browser": {
-            "contextOptions": {
-                "viewport": { "width": VIEWPORT.0, "height": VIEWPORT.1 }
-            },
-            "launchOptions": { "args": LAUNCH_ARGS }
-        }
+        "browser": browser_config()
     });
     if allow_local_files {
         config["allowUnrestrictedFileAccess"] = serde_json::Value::Bool(true);
     }
     config.to_string()
+}
+
+/// The browser engine, channel and executable are deliberately absent: the
+/// Playwright CLI resolves those from its environment and global configuration.
+fn browser_config() -> serde_json::Value {
+    serde_json::json!({
+        "contextOptions": {
+            "viewport": { "width": VIEWPORT.0, "height": VIEWPORT.1 }
+        },
+        "launchOptions": { "args": LAUNCH_ARGS }
+    })
 }
 
 //  Command construction
@@ -463,12 +514,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires playwright-cli and an installed browser"]
+    fn pooled_browser_can_snapshot_a_local_page() {
+        tier1::ux::init();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.html");
+        std::fs::write(&file, "<html><body>hot pool</body></html>").unwrap();
+        let url = format!("file://{}", file.display());
+        let mut browser = BrowserSession::start_pooled().unwrap();
+        assert!(browser.is_alive());
+        let (image, bytes) = browser.snapshot(&url, true).unwrap();
+        assert_eq!((image.width(), image.height()), VIEWPORT);
+        assert_eq!(bytes.unwrap(), 0);
+        drop(browser);
+    }
+
+    #[test]
     fn launch_config_allows_local_files_only_when_asked() {
         let remote: serde_json::Value = serde_json::from_str(&launch_config(false)).unwrap();
         assert!(remote.get("allowUnrestrictedFileAccess").is_none(), "remote pages keep the guard");
 
         let local: serde_json::Value = serde_json::from_str(&launch_config(true)).unwrap();
         assert_eq!(local["allowUnrestrictedFileAccess"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn pooled_and_on_demand_launches_leave_browser_selection_to_playwright() {
+        let pooled: serde_json::Value = serde_json::from_str(&launch_config(true)).unwrap();
+        let on_demand: serde_json::Value = serde_json::from_str(&launch_config(false)).unwrap();
+        assert_eq!(pooled["browser"], on_demand["browser"]);
+        assert_eq!(pooled["browser"], browser_config());
+        for key in ["browserName", "channel", "executablePath"] {
+            assert!(pooled["browser"].get(key).is_none(), "{key}");
+            assert!(pooled["browser"]["launchOptions"].get(key).is_none(), "{key}");
+        }
+        assert!(!open_args("about:blank", "0", None).iter().any(|arg| *arg == "--browser"));
+        assert!(!open_args("about:blank", "30000", None).iter().any(|arg| *arg == "--browser"));
+    }
+
+    #[test]
+    #[ignore = "requires playwright-cli and its configured default browser"]
+    fn pooled_and_on_demand_use_the_same_default_browser() {
+        tier1::ux::init();
+        let standalone = BrowserSession::start(false).unwrap();
+        let pooled = BrowserSession::start_pooled().unwrap();
+        let user_agent = |browser: &BrowserSession| {
+            run_cli(browser.arena.root(), &browser.guard.session, "run-code",
+                &["async page => page.evaluate(() => navigator.userAgent)"]).unwrap()["result"].as_str().unwrap().to_string()
+        };
+        assert_eq!(user_agent(&pooled), user_agent(&standalone));
     }
 
     #[test]
@@ -488,6 +582,15 @@ mod tests {
             "exit 1: Error: Browser \"chrome-for-testing\" is not installed"
         );
         assert_eq!(describe_failure(b"", None), "exited without output");
+    }
+
+    #[test]
+    fn failure_description_retains_the_nested_browser_install_hint() {
+        let stderr = b"Error: Daemon pid=17478: Daemon process exited with code 1\n[PlaywrightError: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome\nRun \"npx playwright install chrome\"] {\n  log: []\n}\n    at x\n";
+        assert_eq!(
+            describe_failure(stderr, Some(1)),
+            "exit 1: Error: Daemon pid=17478: Daemon process exited with code 1: PlaywrightError: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome (Run \"npx playwright install chrome\")"
+        );
     }
 
     #[test]

@@ -179,6 +179,16 @@ where
     F: FnOnce(Arc<Runtime>) -> Fut,
     Fut: std::future::Future<Output = Arc<Runtime>>,
 {
+    run_with_server_ready_hook(tier, hook, || {}).await;
+}
+
+/// Like [`run_with_hook`], with a callback when `serve` has bound its listener.
+pub async fn run_with_server_ready_hook<F, Fut, R>(tier: u8, hook: F, ready: R)
+where
+    F: FnOnce(Arc<Runtime>) -> Fut,
+    Fut: std::future::Future<Output = Arc<Runtime>>,
+    R: FnOnce() + Send + 'static,
+{
     // Initialise the UX subsystem first, it controls all output.
     let ux = crate::ux::init();
 
@@ -218,7 +228,7 @@ where
     };
 
     match cli.command {
-        Command::Serve => run_server(runtime.unwrap()).await,
+        Command::Serve => run_server(runtime.unwrap(), ready).await,
         Command::Thumb { input, output, key, cache } => {
             run_thumb(input, output, key, cache, runtime.unwrap()).await;
         }
@@ -275,7 +285,7 @@ async fn request_buffer_error(error: axum::BoxError) -> axum::response::Response
         .into_response()
 }
 
-async fn run_server(runtime: Arc<Runtime>) {
+async fn run_server(runtime: Arc<Runtime>, ready: impl FnOnce()) {
     use crate::{config::AppConfig, routes};
     use axum::{
         Router, ServiceExt,
@@ -327,6 +337,7 @@ async fn run_server(runtime: Arc<Runtime>) {
             );
         }
     };
+    ready();
 
     // Report the actual port (port 0 means the OS assigned an ephemeral port).
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
@@ -780,7 +791,8 @@ async fn run_check(json: bool, tier: u8) {
     // Recalculate healthy after async checks may have corrected the
     // TCP-only validation from collect().
     if !report.healthy {
-        report.healthy = !matches!(report.tier2, check::TierStatus::Error)
+        report.healthy = report.additional_errors.is_empty()
+            && !matches!(report.tier2, check::TierStatus::Error)
             && !matches!(report.tier3, check::TierStatus::Error)
             && !matches!(report.tier2_validation.status, check::ValidationStatus::Error)
             && !matches!(report.tier3_validation.status, check::ValidationStatus::Error)
