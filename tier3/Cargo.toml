@@ -35,7 +35,7 @@ libc = "0.2"
 # files are ZIPs, legacy .doc/.xls/.ppt are OLE compound files.  Used to find
 # embedded thumbnails (including EMF/WMF previews) and scrape page counts.
 zip = { version = "9", default-features = false, features = ["deflate"] }
-cfb = "0.16"
+cfb = "0.17"
 roxmltree = "0.21"
 
 # serde: serialization for env_check reports.

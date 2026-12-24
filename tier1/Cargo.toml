@@ -55,7 +55,7 @@ utoipa      = { version = "6", optional = true }
 futures     = { version = "0.3", default-features = false, features = ["alloc"] }
 base64      = "0.23"
 infer       = "0.22"
-mozjpeg-rs  = "0.9"
+mozjpeg-rs  = "0.10"
 kamadak-exif = "0.6"
 
 # Image decode/encode - pure-Rust decoders used here are WASM-compatible.
@@ -79,7 +79,7 @@ ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # thumbnails and page count).  WASM-compatible; default features pull in
 # chrono/rayon/time which tier1 does not need and which do not build on wasm.
 # `wasm_js` provides getrandom's wasm32 backend (required on wasm32-unknown-unknown).
-lopdf = { version = "0.47", default-features = false, features = ["wasm_js"] }
+lopdf = { version = "0.48", default-features = false, features = ["wasm_js"] }
 
 # Bytes - zero-copy buffer primitive.  WASM-compatible; used by the native
 # streaming handler and transitively by tokio/axum/reqwest.
@@ -97,7 +97,7 @@ httpdate = "1"
 futures-timer = { version = "3", features = ["wasm-bindgen"] }
 
 #  Native-only
-rusqlite        = { version = "0.43", features = ["bundled"],                optional = true }
+rusqlite        = { version = "0.44", features = ["bundled"],                optional = true }
 tokio           = { version = "1", features = ["full"],                      optional = true }
 axum            = { version = "0.8",                                         optional = true }
 tower-http      = { version = "0.7", features = ["trace", "cors"],           optional = true }

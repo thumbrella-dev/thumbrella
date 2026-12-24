@@ -38,7 +38,7 @@ for tool in meson ninja nasm; do
 done
 
 #  FFmpeg 
-FFMPEG_VERSION=9.0.2
+FFMPEG_VERSION=9.1
 FFMPEG_TARBALL=ffmpeg-${FFMPEG_VERSION}.tar.gz
 FFMPEG_SRC_URL="https://ffmpeg.org/releases/${FFMPEG_TARBALL}"
 FFMPEG_BUILD_DIR="${PROJECT_ROOT}/target/ffmpeg-build/${FFMPEG_VERSION}"

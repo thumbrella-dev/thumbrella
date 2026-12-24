@@ -2,7 +2,8 @@
 
 ## Development
 
-- Optional hot pool for prestarted processes like Blender and Playwright
+- Optional hot pool for prestarted processes like blender and playwright
+- Upgrade ffmpeg 9.1 and other dependencies
 
 ## 2.6.0 - 2026/12/10
 

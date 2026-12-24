@@ -397,7 +397,9 @@ fn render_svg(reader: &mut dyn ReadSeek) -> Option<RenderOutput> {
     let mut svg_str = String::new();
     reader.read_to_string(&mut svg_str).ok()?;
 
-    let tree = resvg::usvg::Tree::from_str(&svg_str, &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_str(
+        &svg_str, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default(),
+    ).ok()?;
     let svg_size = tree.size();
     let (svg_w, svg_h) = (svg_size.width() as f64, svg_size.height() as f64);
     if svg_w <= 0.0 || svg_h <= 0.0 {
@@ -433,16 +435,16 @@ fn render_font(reader: &mut dyn ReadSeek) -> Result<RenderOutput, String> {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).map_err(|e| format!("font read failed: {e}"))?;
 
-    let mut options = resvg::usvg::Options::default();
-    let ids = options.fontdb_mut().load_font_source(
-        resvg::usvg::fontdb::Source::Binary(Arc::new(bytes)),
-    );
-    let id = *ids.first().ok_or("font has no readable faces")?;
-    options.font_resolver.select_font = Box::new(move |_, _| Some(id));
-    options.font_resolver.select_fallback = Box::new(|_, _, _| None);
+    let bytes = Arc::new(bytes);
+    let mut fontdb = resvg::usvg::fontdb::Database::new();
+    let ids = fontdb.load_font_source(resvg::usvg::fontdb::Source::Binary(bytes.clone()));
+    let face = ids.first().and_then(|&id| fontdb.face(id))
+        .ok_or("font has no readable faces")?;
+    let font = SpecimenFont(resvg::usvg::FontData { data: bytes, index: face.index });
+    let resolvers = resvg::usvg::Resolvers { font: &font, ..Default::default() };
 
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="2000"><text id="sample" x="0" y="1000" font-size="1000" fill="#201c27">Tt</text></svg>"##;
-    let tree = resvg::usvg::Tree::from_str(svg, &options)
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default(), &resolvers)
         .map_err(|e| format!("font specimen layout failed: {e}"))?;
     let Some(resvg::usvg::Node::Text(text)) = tree.node_by_id("sample") else {
         return Err("font cannot render the Tt specimen".into());
@@ -523,6 +525,24 @@ fn render_font(reader: &mut dyn ReadSeek) -> Result<RenderOutput, String> {
     })
 }
 
+struct SpecimenFont(resvg::usvg::FontData);
+
+impl resvg::usvg::FontResolver for SpecimenFont {
+    fn select_font(&self, _: &resvg::usvg::Font) -> Option<resvg::usvg::FontKey> {
+        Some(resvg::usvg::FontKey(0))
+    }
+
+    fn select_fallback(
+        &self, _: char, _: &resvg::usvg::Font, _: &[resvg::usvg::FontKey],
+    ) -> Option<resvg::usvg::FontKey> {
+        None
+    }
+
+    fn load(&self, key: resvg::usvg::FontKey) -> Option<resvg::usvg::FontData> {
+        (key == resvg::usvg::FontKey(0)).then(|| self.0.clone())
+    }
+}
+
 fn render_font_shadow(
     glyphs: &resvg::tiny_skia::Pixmap,
     baseline: f32,
@@ -565,12 +585,48 @@ fn render_font_shadow(
 
 #[cfg(test)]
 mod property_tests {
+    use image::GenericImageView;
+
     use super::*;
+
+    // Original geometric T/t outlines keep these tests independent of system fonts.
+    const SPECIMEN_FONT: &[u8] = include_bytes!("../test-data/specimen.ttf");
+
+    fn font_collection(faces: &[&[u8]]) -> Vec<u8> {
+        let mut collection = b"ttcf\0\x01\0\0".to_vec();
+        collection.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        let mut offset = 12 + faces.len() * 4;
+        for face in faces {
+            collection.extend_from_slice(&(offset as u32).to_be_bytes());
+            offset += face.len();
+        }
+        for face in faces {
+            let mut font = face.to_vec();
+            let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+            for i in 0..tables {
+                let offset = 12 + i * 16 + 8;
+                let original = u32::from_be_bytes(font[offset..offset + 4].try_into().unwrap());
+                font[offset..offset + 4].copy_from_slice(
+                    &(original + collection.len() as u32).to_be_bytes(),
+                );
+            }
+            collection.extend_from_slice(&font);
+        }
+        collection
+    }
+
+    fn without_table(font: &[u8], tag: &[u8; 4]) -> Vec<u8> {
+        let mut font = font.to_vec();
+        let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let entry = (0..tables).map(|i| 12 + i * 16)
+            .find(|&offset| &font[offset..offset + 4] == tag).unwrap();
+        font[entry..entry + 4].copy_from_slice(b"none");
+        font
+    }
 
     #[test]
     fn font_specimen_uses_canonical_transparent_canvas_and_source_font() {
-        let data = include_bytes!("../test-data/Tuffy.ttf");
-        let output = render_font(&mut Cursor::new(data)).unwrap();
+        let output = render_font(&mut Cursor::new(SPECIMEN_FONT)).unwrap();
         let image = output.image.to_rgba8();
         let config = ThumbnailConfig::CANONICAL;
         assert_eq!(image.dimensions(), (config.exact_width, config.exact_height));
@@ -586,7 +642,7 @@ mod property_tests {
 
     #[test]
     fn font_specimen_draws_only_the_baseline_and_vertical_markers() {
-        let output = render_font(&mut Cursor::new(include_bytes!("../test-data/Tuffy.ttf"))).unwrap();
+        let output = render_font(&mut Cursor::new(SPECIMEN_FONT)).unwrap();
         let image = output.image.to_rgba8();
         let mut runs = Vec::new();
         let mut total = 0u32;
@@ -661,38 +717,47 @@ mod property_tests {
 
     #[test]
     fn font_collection_renders_its_first_face() {
-        let mut font = include_bytes!("../test-data/Tuffy.ttf").to_vec();
-        let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
-        for i in 0..tables {
-            let offset = 12 + i * 16 + 8;
-            let original = u32::from_be_bytes(font[offset..offset + 4].try_into().unwrap());
-            font[offset..offset + 4].copy_from_slice(&(original + 16).to_be_bytes());
-        }
-        let mut collection = b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".to_vec();
-        collection.extend_from_slice(&font);
+        let second = without_table(SPECIMEN_FONT, b"cmap");
+        let collection = font_collection(&[SPECIMEN_FONT, &second]);
         let actual = render_font(&mut Cursor::new(collection)).unwrap().image.to_rgba8();
-        let expected = render_font(&mut Cursor::new(include_bytes!("../test-data/Tuffy.ttf")))
-            .unwrap().image.to_rgba8();
+        let expected = render_font(&mut Cursor::new(SPECIMEN_FONT)).unwrap().image.to_rgba8();
         assert_eq!(actual, expected);
     }
 
     #[test]
-    fn font_specimen_rejects_missing_character_map() {
-        let mut font = include_bytes!("../test-data/Tuffy.ttf").to_vec();
-        let tables = u16::from_be_bytes([font[4], font[5]]) as usize;
-        let cmap = (0..tables).map(|i| 12 + i * 16)
-            .find(|&offset| &font[offset..offset + 4] == b"cmap").unwrap();
-        font[cmap..cmap + 4].copy_from_slice(b"none");
-        assert!(render_font(&mut Cursor::new(font)).is_err());
+    fn font_collection_uses_the_first_readable_face_index() {
+        let unnamed = without_table(SPECIMEN_FONT, b"name");
+        let collection = font_collection(&[&unnamed, SPECIMEN_FONT]);
+        let actual = render_font(&mut Cursor::new(collection)).unwrap().image.to_rgba8();
+        let expected = render_font(&mut Cursor::new(SPECIMEN_FONT)).unwrap().image.to_rgba8();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn font_specimen_rejects_missing_character_map_without_fallback() {
+        let missing = without_table(SPECIMEN_FONT, b"cmap");
+        let collection = font_collection(&[&missing, SPECIMEN_FONT]);
+        assert!(render_font(&mut Cursor::new(missing)).is_err());
+        assert!(render_font(&mut Cursor::new(collection)).is_err());
     }
 
     #[test]
     fn svg_reports_dimensions_without_raster_depth() {
         let mut svg = Cursor::new(br#"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="red"/></svg>"#.to_vec());
-        let properties = render_svg(&mut svg).unwrap().properties.unwrap();
+        let output = render_svg(&mut svg).unwrap();
+        let properties = output.properties.unwrap();
         assert_eq!(properties["width"], 640);
         assert_eq!(properties["height"], 480);
         assert!(properties.get("bpp").is_none());
+        assert_eq!(output.image.dimensions(), (500, 375));
+        assert_eq!(output.image.to_rgba8().get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn svg_does_not_load_system_fonts() {
+        let mut svg = Cursor::new(br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><text x="0" y="50" font-size="40">Tt</text></svg>"#.to_vec());
+        let output = render_svg(&mut svg).unwrap();
+        assert!(output.image.to_rgba8().pixels().all(|pixel| pixel.0[3] == 0));
     }
 
     #[test]

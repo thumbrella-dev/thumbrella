@@ -20,7 +20,7 @@ $ProjectRoot = Split-Path -Parent $ScriptDir
 Set-Location $ProjectRoot
 
 $vcpkgDir = Join-Path $ScriptDir "vcpkg"
-$vcpkgCommit = "e456309491fd875487bf02b8a0dca76c1b1b00cc" # FFmpeg 9.0.2, port revision 1
+$vcpkgCommit = "e847a87ca2cf996c461f2c9d58f7ed0c53872649" # FFmpeg 9.1
 
 # ---- Clone vcpkg if not already present ----
 if (-not (Test-Path $vcpkgDir)) {
@@ -37,10 +37,10 @@ if (-not (Test-Path $vcpkgDir)) {
 
 $head = git -C $vcpkgDir rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $head -ne $vcpkgCommit) {
-    throw "Existing ffs/vcpkg is not the FFmpeg 9.0.2 baseline. Move it aside or remove it, then rerun this script."
+    throw "Existing ffs/vcpkg is not the FFmpeg 9.1 baseline. Move it aside or remove it, then rerun this script."
 }
 $port = Get-Content (Join-Path $vcpkgDir "ports/ffmpeg/vcpkg.json") -Raw | ConvertFrom-Json
-if ($port.version -ne "9.0.2") { throw "Pinned vcpkg port must provide FFmpeg 9.0.2" }
+if ($port.version -ne "9.1") { throw "Pinned vcpkg port must provide FFmpeg 9.1" }
 
 # ---- Restore the port tree to the pinned baseline ----
 # The patches below are applied to a git working tree, so every run has to
