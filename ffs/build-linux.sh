@@ -146,7 +146,7 @@ image_tiff_pipe,ico,image_webp_pipe,image_psd_pipe,image_qoi_pipe,\
 image_xwd_pipe,image_hdr_pipe,image_pam_pipe,image_j2k_pipe,\
 ape,aiff,au,wav,mp3,aac,flac,ogg \
     \
-    --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpeg4,mpegaudio,\
+    --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegaudio,\
 aac,flac,opus,vorbis,png,gif \
     \
     --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,mpeg4_unpack_bframes \

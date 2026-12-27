@@ -117,6 +117,7 @@ impl Worker {
         match self { Self::Blender(worker) => worker, _ => unreachable!() }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn into_office(self) -> crate::office::OfficeWorker {
         match self { Self::Office(worker) => worker, _ => unreachable!() }
     }
@@ -500,6 +501,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_worker(pool: &Pool<Worker>, tool: Tool) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -528,7 +530,7 @@ mod tests {
         tier1::ux::init();
         let (events, incoming) = channel();
         let pool = Arc::new(Pool::new(
-            &Config::parse("2*soffice,blender,playwright-cli").unwrap(),
+            &Config(BTreeMap::from([(Tool::Blender, 1), (Tool::Office, 2), (Tool::Browser, 1)])),
             |_| true,
             move |tool| {
                 let (ready, wait) = channel();
@@ -585,8 +587,14 @@ mod tests {
     #[test]
     fn parses_pool_tools_and_multipliers() {
         assert_eq!(Config::parse("").unwrap().entries(), Vec::new());
-        assert_eq!(Config::parse("2*soffice,blender,playwright-cli,blender").unwrap().entries(),
-            vec![("blender".into(), 2), ("soffice".into(), 2), ("playwright-cli".into(), 1)]);
+        assert_eq!(Config::parse("blender,playwright-cli,blender").unwrap().entries(),
+            vec![("blender".into(), 2), ("playwright-cli".into(), 1)]);
+        if cfg!(target_os = "linux") {
+            assert_eq!(Config::parse("2*soffice,blender,playwright-cli,blender").unwrap().entries(),
+                vec![("blender".into(), 2), ("soffice".into(), 2), ("playwright-cli".into(), 1)]);
+        } else {
+            assert_eq!(Config::parse("soffice").unwrap_err(), "TBR_POOL: soffice hot pool is only supported on Linux");
+        }
         for raw in ["f3d", "nope", "0*blender", "-1*blender", "2**blender", "blender,", "*blender"] {
             assert!(Config::parse(raw).is_err(), "{raw}");
         }

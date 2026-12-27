@@ -761,7 +761,9 @@ pub(crate) fn run_office_handler_with_startup(
 ) -> Result<RenderOutput, String> {
     tier1::ux::init();
     let arena = ScratchArena::new(2 * MAX_DOCUMENT_BYTES).map_err(|e| format!("scratch arena: {e}"))?;
-    let mut lease = crate::pool::acquire(crate::pool::Tool::Office);
+    let _lease = crate::pool::acquire(crate::pool::Tool::Office);
+    #[cfg(target_os = "linux")]
+    let mut lease = _lease;
     #[cfg(target_os = "linux")]
     let mut worker = if let Some(worker) = lease.as_mut().and_then(|lease| lease.take()) {
         Some(worker.into_office())

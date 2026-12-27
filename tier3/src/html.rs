@@ -197,6 +197,7 @@ pub(crate) struct BrowserSession {
     // Close the detached browser before the scratch directory is removed.
     guard: SessionGuard,
     arena: ScratchArena,
+    #[cfg(unix)]
     pid: Option<i32>,
 }
 
@@ -245,9 +246,17 @@ impl BrowserSession {
         let idle = if pooled { "0".to_string() } else { idle_timeout_arg() };
         let args = open_args("about:blank", &idle, Some(config));
         let opened = run_cli(work_dir, &session, "open", &args)?;
+        #[cfg(unix)]
         let pid = opened.get("pid").and_then(serde_json::Value::as_i64)
             .and_then(|pid| i32::try_from(pid).ok()).filter(|pid| *pid > 0);
-        Ok(Self { guard, arena, pid })
+        #[cfg(not(unix))]
+        let _ = opened;
+        Ok(Self {
+            guard,
+            arena,
+            #[cfg(unix)]
+            pid,
+        })
     }
 
     fn snapshot(&self, url: &str, local: bool) -> Result<(DynamicImage, Result<u64, String>), String> {

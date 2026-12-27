@@ -41,6 +41,8 @@ if ($LASTEXITCODE -ne 0 -or $head -ne $vcpkgCommit) {
 }
 $port = Get-Content (Join-Path $vcpkgDir "ports/ffmpeg/vcpkg.json") -Raw | ConvertFrom-Json
 if ($port.version -ne "9.1") { throw "Pinned vcpkg port must provide FFmpeg 9.1" }
+$dav1dPort = Get-Content (Join-Path $vcpkgDir "ports/dav1d/vcpkg.json") -Raw | ConvertFrom-Json
+if ($dav1dPort.version -ne "1.5.5") { throw "Pinned vcpkg port must provide dav1d 1.5.5" }
 
 # ---- Restore the port tree to the pinned baseline ----
 # The patches below are applied to a git working tree, so every run has to
@@ -63,9 +65,9 @@ try {
 }
 
 # ---- Apply our patches to the vcpkg ports ----
-# One directory per port the build has to correct (ports/ffmpeg for the
-# selective build, ports/dav1d for the MSVC preprocessor fix).  The tree was
-# reset to the pinned commit above, so re-runs are safe.
+# The pinned vcpkg already includes dav1d 1.5.5 (with its MSVC fix); only the
+# FFmpeg port needs patching for the selective build. The tree was reset to
+# the pinned commit above, so re-runs are safe.
 Write-Host "==> Applying port patches ..."
 foreach ($patch in Get-ChildItem -Path (Join-Path $ScriptDir "ports") -Filter "*.patch" -Recurse) {
     Write-Host "  Applying $($patch.Name)"
