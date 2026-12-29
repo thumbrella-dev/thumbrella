@@ -869,7 +869,7 @@ dependencies = [
 
 [[package]]
 name = "ffs-build"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "ffmpeg-next",
  "ffs-check",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "ffs-check"
-version = "2.6.0"
+version = "2.7.0"
 
 [[package]]
 name = "filtra"
@@ -3227,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "thumbrella"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "tier1",
  "tier3",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "tier1"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "axum",
  "base64",
@@ -3277,7 +3277,7 @@ dependencies = [
 
 [[package]]
 name = "tier2"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "dds",
  "exr",
@@ -3298,7 +3298,7 @@ dependencies = [
 
 [[package]]
 name = "tier3"
-version = "2.6.0"
+version = "2.7.0"
 dependencies = [
  "cfb 0.17.0",
  "image",

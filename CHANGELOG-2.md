@@ -2,6 +2,11 @@
 
 ## Development
 
+
+## 2.7.0 - 2026/12/29
+
+New process hot pool for faster requests on heavy external tools
+
 - Optional hot pool for prestarted processes like blender and playwright
 - Upgrade ffmpeg 9.1 and other dependencies
 
