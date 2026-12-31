@@ -97,7 +97,7 @@ async fn check_validates_health_for_both_handoff_targets_with_all_connect_header
                 path.clone(),
                 request.headers().clone(),
             ));
-            let name = path.strip_prefix("/service/").and_then(|p| p.strip_suffix("/health"));
+            let name = path.strip_prefix("/service/").and_then(|p| p.strip_suffix("/check"));
             let (_, status, body, _) = cases
                 .iter()
                 .find(|case| Some(case.0) == name)
@@ -144,7 +144,7 @@ async fn check_validates_health_for_both_handoff_targets_with_all_connect_header
                 }
                 let (method, path, headers) = requests.lock().unwrap().pop().expect(&context);
                 assert_eq!(method, axum::http::Method::GET, "{context}");
-                assert_eq!(path, format!("/service/{name}/health"), "{context}");
+                assert_eq!(path, format!("/service/{name}/check"), "{context}");
                 if with_headers {
                     assert_eq!(headers["x-tbr-handshake"], "health-secret", "{context}");
                     assert_eq!(headers["authorization"], "Bearer tbr_s_health_test", "{context}");
@@ -257,7 +257,7 @@ async fn pin_and_placeholder_requests_are_logged_with_best_effort_redirect_dedup
             panic!("server exited {status}: {}", std::fs::read_to_string(&error_path).unwrap());
         }
         if let Ok(response) = client
-            .get(format!("{base}/health"))
+            .get(format!("{base}/check"))
             .header("x-tbr-handshake", "logging-test-secret")
             .send()
             .await
@@ -367,6 +367,13 @@ async fn health_aliases_return_the_same_payload_and_share_the_handshake_gate() {
         let denied = client.get(format!("{base}{alias}")).send().await.unwrap();
         assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED, "{alias}");
     }
+    let removed = client
+        .get(format!("{base}/thumb"))
+        .header("x-tbr-handshake", "alias-test-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), reqwest::StatusCode::NOT_FOUND);
     drop(server);
 }
 

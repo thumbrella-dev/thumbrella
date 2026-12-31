@@ -60,7 +60,7 @@ pub async fn startup(cfg: &AppConfig) -> Arc<Runtime> {
     };
 
     //  4. Tier-2/3 reachability
-    // TODO: send a HEAD or /health request to cfg.tier2.url / cfg.tier3.url
+    // TODO: send a HEAD or /check request to cfg.tier2.url / cfg.tier3.url
     // and log a warning if the response is not 200.
 
     tracing::debug!("startup: complete");

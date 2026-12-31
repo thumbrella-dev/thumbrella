@@ -31,7 +31,7 @@
 //! POST /cache/lookup
 //!   request: { "url": "<canonical source url>", "cache_format": <u32>,
 //!              "pin_ttl_secs": <u64, defaults to 0> }
-//!   hit:     200 <ThumbMedia json, url restored>
+//!   hit:     200 <ThumbMedia json>
 //!   miss:    200 { "status": "miss", "url": "<url>" }
 //!   internal callers add "include_entry": true to receive CacheEntry metadata
 //!   with absolute deadlines and render cost, with the media URL still omitted
@@ -46,7 +46,7 @@
 //!              "cache_format": <u32>,
 //!              "retain_secs": <u64>,
 //!              "pin_ttl_secs": <u64, defaults to 0>,
-//!              "media": <ThumbMedia json, url omitted> }
+//!              "media": <ThumbMedia json> }
 //!   success: 200 { "status": "stored", "url": "<url>", "ttl_secs": <u64> }
 //!
 //! POST /cache/pin/issue
@@ -183,9 +183,6 @@ struct StoreRequest<'a> {
     promotion: Option<CacheEntryMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expected_cache: Option<String>,
-    /// The stored media.  Its `url` field is cleared: the key already
-    /// identifies the source, so embedding it again would only leak the URL
-    /// into a KV dump.
     media: &'a crate::result::ThumbMedia,
 }
 
@@ -287,7 +284,7 @@ impl CloudCacheBackend {
     fn store(
         &self,
         key: String,
-        mut media: crate::result::ThumbMedia,
+        media: crate::result::ThumbMedia,
         cache_until: u64,
         pin_ttl: u64,
         promotion: Option<CacheEntryMetadata>,
@@ -314,7 +311,6 @@ impl CloudCacheBackend {
                 );
                 return;
             }
-            media.url.clear();
             let body = match serde_json::to_string(&StoreRequest {
                 url: &key,
                 cache_format: crate::TBR_CACHE_VERSION,
@@ -650,7 +646,7 @@ mod tests {
         assert_eq!(promotion["promotion"]["fresh_until"], entry.fresh_until);
         assert_eq!(promotion["promotion"]["pin_until"], entry.pin_until);
         assert_eq!(promotion["promotion"]["render_cost"], 73);
-        assert_eq!(promotion["media"]["url"], "");
+        assert!(promotion["media"].get("url").is_none());
         assert!(promotion["promotion"].get("media").is_none());
     }
 }

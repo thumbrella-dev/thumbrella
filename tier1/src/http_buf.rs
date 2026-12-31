@@ -40,6 +40,9 @@ use web_time::Instant;
 /// Page size for the sparse cache (4 KiB).
 pub const PAGE_SIZE: usize = 4 * 1024;
 
+/// Identifies a capability-backed upload origin, not an ordinary keep-alive origin.
+pub const UPLOAD_HEADER: &str = "x-thumbrella-upload";
+
 /// Stream-to-cursor gaps larger than this trigger a tail Range fetch.
 const STREAM_SKIP_THRESHOLD: u64 = 500 * 1024;
 
@@ -288,6 +291,11 @@ impl<S: HttpStream> HttpBuffer<S> {
 
     pub fn is_streaming(&self) -> bool {
         self.streaming_mode
+    }
+
+    /// Upload-backed HTTP bodies must not be drained for connection reuse.
+    pub fn can_drain(&self) -> bool {
+        self.headers.get(UPLOAD_HEADER).is_none_or(|value| value != "1")
     }
 
     //  Lifecycle

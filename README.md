@@ -59,6 +59,46 @@ library also comes with simple examples to get you started.
 * [Python examples](https://github.com/thumbrella-dev/clients/tree/main/python/examples),
 * [Rust examples](https://github.com/thumbrella-dev/clients/tree/main/rust/examples).
 
+## Native local-media uploads
+
+The standalone native server can thumbnail media held by a client without
+uploading it in advance. Open a WebSocket to `/upload` and send a JSON text
+message:
+
+```json
+{"type":"start","size":12345678,"filename":"clip.mp4","mime":"video/mp4","etag":"version-1","modified":1700000000}
+```
+
+`size` is required (bytes, including zero). `filename` (or `extension`),
+`mime`, `etag` and `modified` are optional. Only the filename extension is
+used; paths are never returned or trusted. `modified` accepts an HTTP date
+string or Unix seconds/milliseconds. The server replies:
+
+```json
+{"type":"ready","url":"http://localhost:3114/upload/<token>/media.mp4","ttl":10}
+```
+
+Send that URL as the ordinary `/batch` item's `url` within ten seconds. Use a
+stable `key` if multiple temporary upload URLs refer to the same cache identity.
+The capability URL can be read without authentication, so do not share it;
+the WebSocket itself requires `x-tbr-handshake` when configured. Browsers
+that cannot set that header can instead offer a WebSocket subprotocol named
+`thumbrella.handshake.<base64url-encoded handshake>`.
+
+The server may send `{"type":"range","id":1,"offset":0,"length":4096}`.
+Reply with binary WebSocket messages containing exactly those bytes in order;
+several binary messages may make up one range. There is only one outstanding
+range per session; it is at most 64 KiB, and the last range is bounded by file
+size. A local read failure can be reported as
+`{"type":"error","id":1,"message":"file unavailable"}`. The server closes the
+socket when the job finishes, expires or fails. Keep it open until then; an
+early close can fail rendering. The URL is single-use per thumbnail job, but
+multiple HTTP range reads and tier handoffs within that job are allowed.
+
+The broker does not cache media bytes. It supports HTTP `GET`, `HEAD`,
+single byte ranges and conditional requests using the optional validators.
+This native endpoint is always enabled; Cloudflare integration is separate.
+
 ## Development
 
 The Rust project is ready to build with a `cargo build --release`.

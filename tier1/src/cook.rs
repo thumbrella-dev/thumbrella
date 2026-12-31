@@ -157,6 +157,8 @@ pub struct Runtime {
     /// out-of-process HTTP round-trip.
     #[cfg(feature = "native")]
     pub renderer: Option<SharedRenderer>,
+    #[cfg(feature = "native")]
+    pub uploads: crate::upload::UploadRegistry,
     /// Tier-2 handoff connect target (URL + optional headers).
     pub handoff_tier2: crate::connect::ConnectTarget,
     /// Tier-3 handoff connect target (URL + optional headers).
@@ -227,6 +229,8 @@ impl Runtime {
             background_image,
             #[cfg(feature = "native")]
             renderer: None,
+            #[cfg(feature = "native")]
+            uploads: crate::upload::UploadRegistry::default(),
             handoff_tier2,
             handoff_tier3,
             handshake,
@@ -789,7 +793,6 @@ impl<S: HttpStream> ThumbCook<S> {
                 Some(ResultSource::Render)
             },
             media: Some(ThumbMedia {
-                url: key,
                 thumbnail: self.out_thumbnail.clone(),
                 mime: self.media.mime.clone().unwrap_or_default(),
                 file_size: self.media.file_size.unwrap_or(0),
@@ -830,7 +833,6 @@ impl<S: HttpStream> ThumbCook<S> {
             source: None,
             pin: None,
             media: Some(ThumbMedia {
-                url: self.input.url.clone(),
                 thumbnail: crate::assets::placeholder_for_kind(kind).to_vec(),
                 mime: self.media.mime.clone().unwrap_or_default(),
                 file_size: self.media.file_size.unwrap_or(0),
@@ -889,7 +891,7 @@ impl<S: HttpStream> ThumbCook<S> {
             http_status: self.http_status,
             kind: self.media.kind,
             extension: self.media.extension.as_deref().map(crate::pipeline::canonical_extension),
-            canonical_url: self.src.canonical_url.clone(),
+            canonical_url: self.src.canonical_url.as_deref().map(crate::upload_protocol::redact_url),
             download_bytes: self.out_download_bytes,
             download_tail_bytes: self.tel_download_tail_bytes,
             io_secs: self.tel_connect_secs + self.tel_io_secs,
@@ -916,9 +918,7 @@ impl<S: HttpStream> ThumbCook<S> {
     /// the keep-alive pool rather than dropped mid-stream.  When draining is
     /// not warranted the connection is closed as before.
     ///
-    /// The payload's `first_page` is always empty (an empty byte array).  It is
-    /// kept on the wire for compatibility, but the receiver reconnects and
-    /// reads from byte 0 either way - the old 4 KiB prefix measured no benefit.
+    /// The receiver reconnects and reads from byte 0.
     pub async fn take_handoff(
         &mut self,
     ) -> (crate::handoff::ThumbHandoff, Option<HttpBuffer<S>>)
@@ -932,8 +932,9 @@ impl<S: HttpStream> ThumbCook<S> {
             let total = buffer.content_length;
             let fetched = buffer.bytes_fetched();
             let limit = HANDOFF_DRAIN_MAX_BYTES;
-            let small_enough =
-                limit > 0 && total.is_some_and(|total| total <= limit && fetched < total);
+            let small_enough = buffer.can_drain()
+                && limit > 0
+                && total.is_some_and(|total| total <= limit && fetched < total);
             if small_enough {
                 drain = Some(buffer);
             } else {
@@ -945,14 +946,13 @@ impl<S: HttpStream> ThumbCook<S> {
             input: self.input.clone(),
             media: self.media.clone(),
             src: self.src.clone(),
-            first_page: Some(Vec::new()),
         };
         (payload, drain)
     }
 
     //  Speculative handoff wakeup
 
-    /// Plan the fire-and-forget `/health` wakeups this cook wants sent.
+    /// Plan the fire-and-forget `/wake` wakeups this cook wants sent.
     ///
     /// Safe to call once the cache phase has resolved to a miss and before
     /// `connect`/`inspect`: by then a fresh cache or debounce hit has already
@@ -1425,7 +1425,7 @@ impl<S: HttpStream> ThumbCook<S> {
                 tried_any = true;
 
                 // A real handoff keeps the target warm for the speculative
-                // wakeup window: no `/health` ping is needed for a server that
+                // wakeup window: no `/wake` ping is needed for a server that
                 // is answering handoffs right now.
                 self.runtime.handoff_wake.record_contact(attempt_tier);
 

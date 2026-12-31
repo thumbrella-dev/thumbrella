@@ -42,6 +42,7 @@ pub mod result;
 pub mod source;
 pub mod spec;
 pub mod tracelog;
+pub mod upload_protocol;
 pub mod url_safety;
 
 //  Native-only modules
@@ -69,6 +70,9 @@ pub mod cli;
 
 #[cfg(feature = "native")]
 pub mod renderer;
+
+#[cfg(feature = "native")]
+pub mod upload;
 
 //  Convenience re-exports
 
@@ -152,7 +156,7 @@ pub const TBR_VERSION: &str = env!("CARGO_PKG_VERSION");
 ///
 /// Per-process caches - the memory backend and the sticky frontend - do not
 /// need it: they cannot outlive the build that wrote them.
-pub const TBR_CACHE_VERSION: u32 = 6;
+pub const TBR_CACHE_VERSION: u32 = 7;
 
 //  Runtime builder helpers
 

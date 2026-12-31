@@ -3,10 +3,9 @@
 //! Routes:
 //! - `GET  /favicon.ico`                  - public browser icon (PNG)
 //! - `GET  /health`                       - liveness probe
-//! - `GET  /wake`, `GET /check`           - aliases for `/health` (handoff warmup pings)
+//! - `GET  /wake`, `GET /check`           - handoff wakeups and client readiness
 //! - `GET  /placeholder/:kind.jpeg`       - static placeholder thumbnail for a file kind
 //! - `GET  /thumb.jpeg?url=<url>`         - single thumbnail; returns raw JPEG bytes (canonical)
-//! - `GET  /thumb?url=<url>`              - same handler; alias without extension
 //! - `GET  /pin/:id.jpeg`                 - pinned JPEG or kind placeholder redirect
 //! - `POST /handoff`                      - trusted tier-to-tier thumbnail handoff
 //! - `POST /batch`                        - batch thumbnail + describe; waits for all items, returns one JSON object
@@ -121,7 +120,7 @@ fn log_result(result: &crate::ThumbResult, duration_ms: u64) {
     let ux = ux::get();
     let media = result.media.as_ref();
     ux.log_thumb_result(
-        &result.url,
+        &crate::upload::redact_url(&result.url),
         result_status_code(result),
         duration_ms,
         media.map(|m| kind_str(m.kind)),
@@ -153,11 +152,9 @@ fn health_slot(path: &str) -> usize {
 /// The `thumbrella` field is the major version only - no minor or patch,
 /// for safety against version-based targeting.
 ///
-/// The same handler answers `GET /wake` and `GET /check`.  A tier that is about
-/// to hand work off pings one of those paths as a speculative wakeup
-/// (see [`crate::prewarm`]); keeping them separate from the liveness
-/// `/health` makes the purpose obvious in server and platform logs.  Older
-/// servers answer 404 there, which the sender does not care about.
+/// The same handler answers `GET /wake` for speculative tier wakeups and
+/// `GET /check` for client readiness verification. Keeping them separate from
+/// the liveness `/health` makes the purpose obvious in server and platform logs.
 ///
 /// Logging is rate-limited: after [`HEALTH_LOG_LIMIT`] health-style requests -
 /// counted across all three paths, because they are the same request shape and
@@ -326,6 +323,14 @@ pub fn public_thumbnail_routes() -> axum::Router<Arc<Runtime>> {
         // Added after the logging layer: docs do not belong in the thumbnail
         // request log.
         .route("/openapi.json", get(openapi_json))
+}
+
+pub fn upload_routes() -> axum::Router<Arc<Runtime>> {
+    use axum::routing::get;
+    axum::Router::new()
+        .route("/upload", get(crate::upload::websocket))
+        .route("/upload/{token}", get(crate::upload::source).head(crate::upload::source))
+        .route("/upload/{token}/{filename}", get(crate::upload::source).head(crate::upload::source))
 }
 
 /// `GET /openapi.json` - the machine-readable HTTP contract.
@@ -1150,8 +1155,7 @@ mod pin_tests {
 ///
 /// The `.jpeg` suffix on the path is the canonical form - it allows CDNs, social
 /// media unfurlers, and image-aware middleware to identify the response as a JPEG
-/// image from the URL alone without fetching it.  `/thumb` is an alias that maps
-/// to the same handler for callers that prefer extension-free URLs.
+/// image from the URL alone without fetching it.
 ///
 /// This endpoint does not accept or return cache hints - use `/batch` for
 /// conditional requests.
@@ -1172,6 +1176,8 @@ mod pin_tests {
 pub struct ThumbQuery {
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 pub async fn thumb(
@@ -1190,11 +1196,19 @@ pub async fn thumb(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "url parameter is required" })))
             .into_response();
     }
-    let url = match normalize_url(url_raw.clone(), runtime.allow_local) {
-        Ok(u) => u,
-        Err(msg) => {
-            log_early_exit(method.as_str(), "/thumb.jpeg", &format!("{msg} ({url_raw})"), &ip);
-            return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+    let url =
+        match normalize_url(url_raw.clone(), runtime.allow_local || runtime.uploads.owns_url(&url_raw))
+        {
+            Ok(u) => u,
+            Err(msg) => {
+                log_early_exit(method.as_str(), "/thumb.jpeg", &format!("{msg} ({url_raw})"), &ip);
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+            }
+        };
+    let _upload = match runtime.uploads.claim_url(&url) {
+        Ok(claim) => claim,
+        Err((status, message)) => {
+            return (status, Json(json!({ "error": message }))).into_response();
         }
     };
 
@@ -1202,7 +1216,7 @@ pub async fn thumb(
         url: url.clone(),
         cache: None,
         allow_local: runtime.allow_local,
-        key: None,
+        key: q.key,
         cache_disabled: false,
     };
     let (result, _trace, mut after) =
@@ -1215,7 +1229,7 @@ pub async fn thumb(
     _ux.log_single_thumb(
         method.as_str(),
         "/thumb.jpeg",
-        &url,
+        &crate::upload::redact_url(&url),
         result_status_code(&result),
         duration_ms,
         media.map(|m| kind_str(m.kind)),
@@ -1291,12 +1305,20 @@ pub async fn batch(
     let mut jobs = Vec::with_capacity(req.items.len());
     for (idx, input) in req.items.into_iter().enumerate() {
         let (requested_url, cache, key, cache_disabled) = input.into_parts();
-        let url = match normalize_url(requested_url.clone(), runtime.allow_local) {
+        let url = match normalize_url(
+            requested_url.clone(),
+            runtime.allow_local || runtime.uploads.owns_url(&requested_url),
+        ) {
             Ok(u) => u,
             Err(msg) => {
                 // One rejected item aborts the whole batch - no item is
                 // processed, so report what was refused and why.
-                log_early_exit("POST", "/batch", &format!("{msg} ({requested_url})"), &ip);
+                log_early_exit(
+                    "POST",
+                    "/batch",
+                    &format!("{msg} ({})", crate::upload::redact_url(&requested_url)),
+                    &ip,
+                );
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({ "error": format!("items[{idx}]: {msg}") })),
@@ -1331,6 +1353,13 @@ pub async fn batch(
     } else {
         Vec::new()
     };
+    let jobs: Vec<_> = jobs
+        .into_iter()
+        .map(|(idx, requested_url, spec)| {
+            let claim = runtime.uploads.claim_url(&spec.url);
+            (idx, requested_url, spec, claim)
+        })
+        .collect();
     let count = jobs.len() + overflow.len();
 
     // Log batch start.
@@ -1346,10 +1375,20 @@ pub async fn batch(
         }
         tokio::spawn(async move {
             let mut pending = JoinSet::new();
-            for (_idx, requested_url, spec) in jobs {
+            for (_idx, requested_url, spec, claim) in jobs {
                 let item_runtime = Arc::clone(&batch_runtime);
                 let item_tx = tx.clone();
                 pending.spawn(async move {
+                    let _upload = match claim {
+                        Ok(claim) => claim,
+                        Err((status, message)) => {
+                            let result = upload_error(requested_url, spec, status, message);
+                            let _ = item_tx.send(as_ndjson_line(
+                                serde_json::to_value(&result).unwrap_or_default(),
+                            ));
+                            return;
+                        }
+                    };
                     let t_item = Instant::now();
                     let progress_tx = item_tx.clone();
                     let progress_url = requested_url.clone();
@@ -1389,9 +1428,21 @@ pub async fn batch(
 
     // Non-streaming: wait for all, then log each result.
     let mut pool = FuturesUnordered::new();
-    for (idx, requested_url, spec) in jobs {
+    for (idx, requested_url, spec, claim) in jobs {
         let job_runtime = Arc::clone(&runtime);
         pool.push(async move {
+            let _upload = match claim {
+                Ok(claim) => claim,
+                Err((status, message)) => {
+                    return (
+                        idx,
+                        upload_error(requested_url, spec, status, message),
+                        crate::ThumbTrace::default(),
+                        crate::after::AfterResponse::new(),
+                        0,
+                    );
+                }
+            };
             let t_item = Instant::now();
             let (mut result, trace, after) =
                 ThumbCook::<PlatformStream>::from_input(spec, job_runtime).run().await;
@@ -1420,6 +1471,23 @@ pub async fn batch(
         );
     }
     response
+}
+
+fn upload_error(url: String, spec: InputSpec, status: StatusCode, message: &str) -> ThumbResult {
+    ThumbResult {
+        key: spec.cache_identity(),
+        url,
+        status: crate::result::ResultStatus::Failed,
+        message: Some(message.into()),
+        source: Some(ResultSource::Client),
+        http_status: Some(status.as_u16()),
+        media: Some(crate::ThumbMedia {
+            placeholder: "failed".into(),
+            thumbnail: crate::assets::placeholders::FAILED.to_vec(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// Validate and normalise a URL from a request query parameter.
@@ -1535,7 +1603,7 @@ pub async fn handoff(
     _ux.log_single_thumb(
         "POST",
         "/handoff",
-        &url,
+        &crate::upload::redact_url(&url),
         if result.status == crate::result::ResultStatus::Success { 200 } else { 500 },
         duration_ms,
         media.map(|m| kind_str(m.kind)),

@@ -52,8 +52,7 @@ pub struct CacheEntryMetadata {
 }
 
 impl CacheEntryMetadata {
-    pub fn with_media(self, mut media: ThumbMedia) -> CacheEntry {
-        media.url.clear();
+    pub fn with_media(self, media: ThumbMedia) -> CacheEntry {
         CacheEntry {
             media,
             fresh_until: self.fresh_until,
@@ -66,8 +65,7 @@ impl CacheEntryMetadata {
 }
 
 impl CacheEntry {
-    pub fn new(mut media: ThumbMedia, cost: u8, cache_until: u64, pin_ttl: u64, now: u64) -> Self {
-        media.url.clear();
+    pub fn new(media: ThumbMedia, cost: u8, cache_until: u64, pin_ttl: u64, now: u64) -> Self {
         Self {
             fresh_until: Self::freshness_deadline(&media.cache),
             media,
@@ -1272,7 +1270,6 @@ mod tests {
     fn entry_lifetimes_are_independent_and_refresh_is_monotonic() {
         let mut entry = CacheEntry::new(
             ThumbMedia {
-                url: "https://example.com/a".into(),
                 ..Default::default()
             },
             7,
@@ -1280,7 +1277,6 @@ mod tests {
             300,
             100,
         );
-        assert!(entry.media.url.is_empty());
         assert_eq!(entry.retain_until(), 400);
         assert!(entry.lookup(200, false, 999).is_none());
         assert!(entry.lookup(200, true, 999).is_some());
@@ -1301,7 +1297,6 @@ mod tests {
 
     fn media() -> ThumbMedia {
         ThumbMedia {
-            url: "https://example.com/a.jpg".into(),
             cache: CacheHints::expiring_in(60).encode(60),
             thumbnail: vec![1, 2, 3],
             ..Default::default()
@@ -1360,7 +1355,7 @@ mod tests {
         let now = unix_now_secs();
         backend.put("cache".into(), media(), 5, now + 600, 0).await;
         assert!(backend.get_pin("cache").await.is_none());
-        assert!(backend.get("cache", 0).await.unwrap().url.is_empty());
+        assert!(backend.get("cache", 0).await.is_some());
         assert!(backend.get("cache", 600).await.is_some());
         assert!(backend.get_pin("cache").await.is_some());
         backend.put("cache".into(), media(), 5, now - 1, 0).await;

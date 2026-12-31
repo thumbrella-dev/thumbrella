@@ -43,7 +43,7 @@ fn pin_identifiers_have_unique_kind_letters_and_twelve_url_safe_hash_characters(
     ];
     let secret = PinSecret::from_bytes(vec![0x0b; 32]).unwrap();
     let other = PinSecret::from_bytes(vec![0x0c; 32]).unwrap();
-    assert_eq!(secret.candidate(FileKind::Image, "https://example.com/image.jpg", 0), "ilWcYW3cK572k");
+    assert_eq!(secret.candidate(FileKind::Image, "https://example.com/image.jpg", 0), "ixf7LX6o66EvW");
     let mut letters = std::collections::HashSet::new();
     for kind in kinds {
         assert!(letters.insert(kind_letter(kind)));

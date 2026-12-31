@@ -264,7 +264,7 @@ fn missing_tools_tip(env: &tier3::env_check::EnvReport) -> Option<String> {
     if missing.len() > shown.len() {
         list.push_str(" and more");
     }
-    Some(format!("install external tools or use TBR_TIER3 to enable {list}"))
+    Some(format!("install external for {list}, see `thumbrella formats` for details"))
 }
 
 /// Build tier-3 diagnostic sections from the format manifest and env report.

@@ -301,16 +301,15 @@ async fn run_server(runtime: Arc<Runtime>, ready: impl FnOnce()) {
         .route("/", get(routes::landing))
         .route("/favicon.ico", get(routes::favicon))
         .merge(routes::public_thumbnail_routes())
+        .merge(routes::upload_routes())
         .merge(
             Router::new()
                 .route("/health", get(routes::health))
-                // Aliases for the speculative handoff wakeup ping.  Same
-                // handler and middleware as /health; a separate path keeps the
-                // purpose visible in logs.  See tier1::prewarm.
+                // Separate paths for handoff wakeups and client readiness.
+                // Same handler and middleware as /health; logs retain purpose.
                 .route("/wake", get(routes::health))
                 .route("/check", get(routes::health))
                 .route("/thumb.jpeg", get(routes::thumb))
-                .route("/thumb", get(routes::thumb))
                 .route("/handoff", post(routes::handoff))
                 .route(
                     "/batch",
@@ -841,12 +840,12 @@ async fn validate_handoff_health(
     }
 }
 
-/// Verify a handoff target's `/health` response, including cloud token validity.
+/// Verify a handoff target's `/check` response, including cloud token validity.
 async fn check_handoff_health(
     url: &str,
     headers: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    let health_url = format!("{}/health", url.trim_end_matches('/'));
+    let health_url = format!("{}/check", url.trim_end_matches('/'));
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))

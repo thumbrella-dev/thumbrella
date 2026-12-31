@@ -139,42 +139,6 @@ pub fn content_hash_from_headers(
 
     None
 }
-/// Extract a freshness token from HTTP response headers.
-///
-/// Prefers `ETag` over `Last-Modified`.  The returned string is opaque - its
-/// leading character encodes the kind so [`conditional_headers`] can reconstruct
-/// the right request header without the caller needing to track that separately:
-/// - `E…` → was an ETag
-/// - `M…` → was a Last-Modified value
-///
-/// Returns `None` if neither header is present.
-#[deprecated(note = "use CacheHints::from_response_headers instead")]
-pub fn etag_from_headers(headers: &std::collections::HashMap<String, String>) -> Option<String> {
-    if let Some(v) = headers.get("etag") {
-        return Some(format!("E{v}"));
-    }
-    if let Some(v) = headers.get("last-modified") {
-        return Some(format!("M{v}"));
-    }
-    None
-}
-
-/// Return the HTTP conditional-request headers for a stored etag string.
-///
-/// The inverse of [`etag_from_headers`]: given the opaque token produced
-/// earlier, returns the `(header-name, value)` pair to include in a
-/// subsequent fetch so the server can respond with `304 Not Modified`.
-///
-/// Returns `None` if the string is empty or has an unrecognised prefix.
-#[deprecated(note = "use CacheHints::to_conditional instead")]
-pub fn conditional_headers(etag: &str) -> Option<(&'static str, &str)> {
-    match etag.as_bytes().first() {
-        Some(b'E') => Some(("if-none-match", &etag[1..])),
-        Some(b'M') => Some(("if-modified-since", &etag[1..])),
-        _ => None,
-    }
-}
-
 //  CacheHints
 
 /// Structured cache freshness hints derived from upstream HTTP response headers.

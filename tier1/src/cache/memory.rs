@@ -154,7 +154,7 @@ impl CacheBackend for MemoryCacheBackend {
         Box::pin(async move { self.lookup(key, true, 0) })
     }
 
-    fn promote(&self, key: String, mut entry: CacheEntry) -> DeferredFuture {
+    fn promote(&self, key: String, entry: CacheEntry) -> DeferredFuture {
         let cache = Arc::clone(&self.cache);
         Box::pin(async move {
             let now = unix_now_secs();
@@ -164,7 +164,6 @@ impl CacheBackend for MemoryCacheBackend {
             {
                 return;
             }
-            entry.media.url.clear();
             cache.insert(key, entry);
         })
     }
@@ -179,7 +178,6 @@ impl CacheBackend for MemoryCacheBackend {
                 }
                 entry.pin_until = entry.pin_until.max(existing.pin_until);
             }
-            entry.media.url.clear();
             if entry.retain_until() <= unix_now_secs() {
                 cache.invalidate(&key);
             } else {

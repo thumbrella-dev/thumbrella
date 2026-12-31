@@ -338,7 +338,7 @@ async fn arithmetic_jpeg_renders_through_a_real_tier3_handoff() {
                 panic!("tier3 exited {status}: {stderr}");
             }
             if let Ok(response) =
-                client.get(format!("{base}/health")).header("x-tbr-handshake", handshake).send().await
+                client.get(format!("{base}/check")).header("x-tbr-handshake", handshake).send().await
                 && response.status().is_success()
             {
                 break;

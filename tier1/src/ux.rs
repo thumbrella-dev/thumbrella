@@ -492,7 +492,7 @@ impl Ux {
         let _ = io::stdout().write_all(line.as_bytes());
     }
 
-    /// Log a single-thumb request (GET /thumb).
+    /// Log a single-thumb request (GET /thumb.jpeg).
     #[allow(clippy::too_many_arguments)]
     pub fn log_single_thumb(
         &self,

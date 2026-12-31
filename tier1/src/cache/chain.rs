@@ -162,7 +162,6 @@ mod tests {
             ThumbMedia {
                 thumbnail: vec![1, 2, 3],
                 cache: crate::CacheHints::expiring_in(60).encode(60),
-                url: "https://example.com/source.jpg".into(),
                 ..Default::default()
             },
             73,
@@ -194,7 +193,6 @@ mod tests {
         assert_eq!(copy.fresh_until, original.fresh_until);
         assert_eq!(copy.pin_until, original.pin_until);
         assert_eq!(copy.render_cost, original.render_cost);
-        assert!(copy.media.url.is_empty());
         assert!(chain.get("key", 0).await.is_some());
         assert_eq!(sqlite.reads.load(Ordering::SeqCst), 1);
     }

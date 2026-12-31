@@ -68,6 +68,11 @@ pub async fn connect<S: HttpStream>(cook: &mut ThumbCook<S>) {
     let buf = match HttpBuffer::<S>::open(cook.input.url.clone(), options).await {
         Ok(buf) => buf,
         Err(e) => {
+            #[cfg(feature = "native")]
+            if crate::upload::is_upload_url(&cook.input.url) {
+                cook.fail("upload source unavailable");
+                return;
+            }
             cook.fail(e.to_string());
             return;
         }
@@ -76,9 +81,14 @@ pub async fn connect<S: HttpStream>(cook: &mut ThumbCook<S>) {
 
     cook.http_status = Some(buf.status);
     cook.http_headers = buf.headers.clone();
+    if cook.http_headers.get(crate::http_buf::UPLOAD_HEADER).is_some_and(|value| value == "1") {
+        // The raw capability response must not be cached by HTTP intermediaries.
+        // That policy is not a restriction on thumbnails stored under a stable key.
+        cook.http_headers.remove("cache-control");
+    }
     cook.http_accepts_ranges = buf.accepts_ranges;
     cook.media.file_size = buf.content_length;
-    cook.src.cache_hints = CacheHints::from_response_headers(&buf.headers);
+    cook.src.cache_hints = CacheHints::from_response_headers(&cook.http_headers);
 
     // 429 / 503 - rate limiting: engage origin back-off, return Unavailable.
     // Parse `Retry-After` (integer seconds only); fall back to default TTL.

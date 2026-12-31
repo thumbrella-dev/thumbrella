@@ -80,12 +80,12 @@ def http_get(url, timeout=10):
 
 
 def wait_for_server(port, timeout=SERVE_STARTUP_TIMEOUT):
-    """Poll /health until the server responds or timeout expires."""
+    """Poll /check until the server is ready or timeout expires."""
     deadline = time.monotonic() + timeout
     last_error = None
     while time.monotonic() < deadline:
         try:
-            status, _ = http_get(f"http://127.0.0.1:{port}/health", timeout=2)
+            status, _ = http_get(f"http://127.0.0.1:{port}/check", timeout=2)
             if status == 200:
                 return True
         except (urllib.error.URLError, OSError, ConnectionRefusedError) as e:

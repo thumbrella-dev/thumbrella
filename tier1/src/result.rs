@@ -97,7 +97,7 @@ pub struct CallRecord {
 ///
 /// Two results for the same source file share identical `ThumbMedia`.
 /// Clients can compare fields to deduplicate across requests; the server
-/// stores this payload inside a cache entry, with its source URL cleared.
+/// stores this payload inside a cache entry independently of the source URL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ThumbMedia {
@@ -125,14 +125,11 @@ pub struct ThumbMedia {
     #[serde(with = "base64_bytes")]
     #[cfg_attr(feature = "openapi", schema(value_type = String, format = Byte))]
     pub thumbnail: Vec<u8>,
-    /// Source URL that produced this thumbnail.
-    pub url: String,
 }
 
 impl Default for ThumbMedia {
     fn default() -> Self {
         Self {
-            url: String::new(),
             thumbnail: Vec::new(),
             mime: String::new(),
             cache: String::new(),

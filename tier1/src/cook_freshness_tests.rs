@@ -494,7 +494,7 @@ async fn handoff_closes_large_or_unknown_bodies_without_draining() {
 }
 
 #[tokio::test]
-async fn handoff_payload_carries_an_empty_prefix() {
+async fn handoff_payload_does_not_carry_a_prefix() {
     // The sender reads a page during inspect, but the payload must not carry it.
     let mut response = reply(
         200,
@@ -509,9 +509,8 @@ async fn handoff_payload_carries_an_empty_prefix() {
     let _ = cook.http_read(&mut head).await.unwrap();
 
     let (payload, _drain) = cook.take_handoff().await;
-    assert_eq!(payload.first_page.as_deref(), Some(&[][..]));
     let wire = serde_json::to_value(&payload).unwrap();
-    assert_eq!(wire["first_page"], serde_json::json!([]));
+    assert!(wire.get("first_page").is_none());
 }
 
 #[tokio::test]

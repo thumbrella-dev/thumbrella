@@ -161,12 +161,13 @@ pub fn batch() {}
 ///
 /// On Thumb Cloud an `Authorization: Bearer <token>` header is optional.  If
 /// present, the token is validated and reported as `token` in the body, which
-/// makes `/health` a cheap auth check and cache warmer - but the status is the
+/// makes `/check` a cheap auth check and cache warmer - but the status is the
 /// same whether the token is valid, invalid, or absent.  Standalone servers
 /// ignore the header; when they run with `TBR_HANDSHAKE` they require the
 /// handshake header like the other service endpoints.
 ///
-/// `/wake` and `/check` are aliases used by tier handoff warmups.
+/// `/check` is the client readiness probe; `/wake` is reserved for speculative
+/// tier handoff warmups.
 #[utoipa::path(
     get,
     path = "/health",
@@ -179,6 +180,23 @@ pub fn batch() {}
     )
 )]
 pub fn health() {}
+
+/// Client readiness and authentication check.
+///
+/// Identical to `/health`, but recorded separately so client verification
+/// requests can be distinguished from liveness probes and tier wakeups.
+#[utoipa::path(
+    get,
+    path = "/check",
+    tag = "service",
+    operation_id = "check",
+    security(()),
+    responses(
+        (status = 200, description = "Service is ready; optional cloud token validity is reported.", body = HealthInfo),
+        (status = 429, description = "Too many requests from this client."),
+    )
+)]
+pub fn check() {}
 
 /// Static placeholder icon for a file kind.
 ///
@@ -228,7 +246,7 @@ either.";
 
 /// The complete OpenAPI document.
 ///
-/// Registered paths pull in their referenced schemas automatically.  Three
+/// Registered paths pull in their referenced schemas automatically.  Two
 /// groups are deliberately absent:
 ///
 /// - `POST /handoff` and the `/cache/*` family - server-to-server plumbing,
@@ -237,8 +255,6 @@ either.";
 ///   to clients as `ThumbResult.pin` values.  Treating them as discoverable
 ///   endpoints would invite guessing; the value is documented on the field
 ///   that returns it instead.
-/// - `GET /thumb` - a legacy extension-free alias of `/thumb.jpeg`.  It stays
-///   served for compatibility but is not part of the documented surface.
 #[derive(OpenApi)]
 #[openapi(
     info(
@@ -254,7 +270,7 @@ either.";
         (name = "thumbnails", description = "Thumbnail production and resolution."),
         (name = "service", description = "Health and static assets."),
     ),
-    paths(thumb, batch, health, placeholder),
+    paths(thumb, batch, health, check, placeholder),
 )]
 pub struct ApiDoc;
 
@@ -264,8 +280,8 @@ pub struct ApiDoc;
 /// new route cannot be added without updating the document: the test fails
 /// until both sides agree.
 #[cfg_attr(not(test), allow(dead_code))]
-pub const EXPECTED_PATHS: [&str; 4] =
-    ["/batch", "/health", "/placeholder/{kind}", "/thumb.jpeg"];
+pub const EXPECTED_PATHS: [&str; 5] =
+    ["/batch", "/check", "/health", "/placeholder/{kind}", "/thumb.jpeg"];
 
 /// The document as a value.
 ///
@@ -293,7 +309,7 @@ pub fn document() -> utoipa::openapi::OpenApi {
         {
             let mut scheme = Http::new(HttpAuthScheme::Bearer);
             scheme.description = Some(
-                "Thumb Cloud only: required for /thumb.jpeg and /batch, optional on /health. \
+                "Thumb Cloud only: required for /thumb.jpeg and /batch, optional on /check and /health. \
                  Standalone servers ignore this header."
                     .to_string(),
             );

@@ -1,4 +1,4 @@
-//! Speculative handoff wakeups - a fire-and-forget `/health` ping.
+//! Speculative handoff wakeups - a fire-and-forget `/wake` ping.
 //!
 //! # Why
 //!
@@ -7,7 +7,7 @@
 //! thumbrella binary, and link its decoders before `/handoff` can be answered.
 //! The cook already spends tens of milliseconds on the origin connection and
 //! the type sniff before it knows whether a handoff is even needed, so a
-//! `GET /health` issued at the start of that window gives a cold server a
+//! `GET /wake` issued at the start of that window gives a cold server a
 //! useful head start at zero cost to the request.
 //!
 //! The response is never inspected and nothing waits for it.  It is fine for
@@ -67,14 +67,14 @@ pub struct WakePlan {
     /// Handoff server base URL, exactly as configured in the connect target.
     pub url: String,
     /// Headers from the connect target (`x-tbr-handshake`, `Authorization`, …).
-    /// `/health` sits behind the handshake middleware, so these are required.
+    /// `/wake` sits behind the handshake middleware, so these are required.
     pub headers: HashMap<String, String>,
 }
 
 impl WakePlan {
-    /// `GET <url>/health` - the endpoint every thumbrella server exposes.
+    /// `GET <url>/wake` - the endpoint every thumbrella server exposes.
     pub fn endpoint(&self) -> String {
-        format!("{}/health", self.url.trim_end_matches('/'))
+        format!("{}/wake", self.url.trim_end_matches('/'))
     }
 }
 
@@ -240,7 +240,7 @@ async fn ping(plan: WakePlan) {
 /// Deliberately separate from the handoff transport: the wakeup must never
 /// occupy a pooled connection or a connection slot that a real handoff is
 /// about to need, and its timeouts are far shorter (a cold server may take
-/// seconds to answer `/health`, and we do not care).
+/// seconds to answer `/wake`, and we do not care).
 #[cfg(feature = "native")]
 fn client() -> Option<&'static reqwest::Client> {
     use std::sync::OnceLock;
@@ -301,7 +301,7 @@ mod tests {
         let rt = runtime(Some("http://t2"), Some("http://t3"));
         let plans = plans_for("https://example.com/a.png", &rt);
         assert_eq!(tiers(&plans), vec![2]);
-        assert_eq!(plans[0].endpoint(), "http://t2/health");
+        assert_eq!(plans[0].endpoint(), "http://t2/wake");
     }
 
     #[test]

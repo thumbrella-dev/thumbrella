@@ -176,7 +176,7 @@ impl SqliteCacheBackend {
     fn write_entry(
         &self,
         key: String,
-        mut entry: CacheEntry,
+        entry: CacheEntry,
         only_if_absent: bool,
         expected_cache: Option<String>,
     ) -> DeferredFuture {
@@ -184,7 +184,6 @@ impl SqliteCacheBackend {
         let max_bytes = self.max_bytes;
         let key = format_scoped_key(&key);
         Box::pin(async move {
-            entry.media.url.clear();
             let value = match serde_json::to_string(&entry.media) {
                 Ok(value) => value,
                 Err(e) => {
@@ -944,7 +943,6 @@ mod tests {
         let backend = SqliteCacheBackend::open(":memory:").unwrap();
         let now = unix_now_secs();
         let media = ThumbMedia {
-            url: "https://example.com/private-source".into(),
             cache: CacheHints::expiring_in(600).encode(600),
             thumbnail: vec![1, 2, 3],
             ..Default::default()

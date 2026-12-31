@@ -99,7 +99,7 @@ futures-timer = { version = "3", features = ["wasm-bindgen"] }
 #  Native-only
 rusqlite        = { version = "0.44", features = ["bundled"],                optional = true }
 tokio           = { version = "1", features = ["full"],                      optional = true }
-axum            = { version = "0.8",                                         optional = true }
+axum            = { version = "0.8", features = ["ws"],                      optional = true }
 tower-http      = { version = "0.7", features = ["trace", "cors"],           optional = true }
 tower           = { version = "0.5", features = ["buffer", "limit"],        optional = true }
 reqwest         = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2", "json"], optional = true }
@@ -113,3 +113,6 @@ moka            = { version = "0.12", features = ["sync", "future"],          op
 
 [build-dependencies]
 sha2 = "0.11"
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
