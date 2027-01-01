@@ -1,8 +1,5 @@
 # Thumbrella Server 2.x changelog
 
-## Development
-
-
 ## 2.7.0 - 2026/12/29
 
 New process hot pool for faster requests on heavy external tools

@@ -261,7 +261,7 @@ jobs:
             $0 ~ "^## " ver " - " { in_section=1; next }
             $0 ~ "^## " && in_section { exit }
             in_section { print }
-          ' CHANGELOG-2.md)
+          ' CHANGELOG-3.md)
           # Write to file to avoid newline issues with GITHUB_OUTPUT
           echo "${BODY}" > /tmp/release-notes.md
           # Use EOF delimiter for multi-line output

@@ -2,6 +2,11 @@
 
 ## Development
 
+
+## 3.0.0 - 2027/01/01
+
+Websocket uploads allow thumbnails from local data
+
 - Uploaded media through /upload urls with websockets
 - Remove media `url` from results
 - Remove legacy /thumb endpoint alias for /thumb.jpeg
